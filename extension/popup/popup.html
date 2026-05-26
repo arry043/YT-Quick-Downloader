@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YT Quick Download</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+
+<body>
+  <div class="popup-container">
+    <!-- Header -->
+    <header class="popup-header">
+      <div class="popup-logo">
+        <img id="ytqd-popup-logo" alt="Logo" width="22" height="22"
+          style="vertical-align:middle;border-radius:6px;box-shadow:0 1px 4px #0002;">
+        <span>YT Quick Download</span>
+      </div>
+      <span class="popup-version">v1.0.0</span>
+    </header>
+
+    <!-- Current Video Section -->
+    <section id="current-video-section" class="popup-section" style="display:none">
+      <h3 class="section-label">Current Video</h3>
+      <div class="current-video">
+        <p id="current-video-title" class="video-title">—</p>
+        <button id="quick-download-btn" class="popup-btn primary">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+            <path d="M12 16l-5-5h3V4h4v7h3l-5 5zm-7 2h14v2H5v-2z" />
+          </svg>
+          Quick Download
+        </button>
+      </div>
+    </section>
+
+    <section id="no-video-section" class="popup-section">
+      <div class="empty-state">
+        <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor" opacity="0.3">
+          <path
+            d="M21 3H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H3V5h18v14zM10 8l5 4-5 4V8z" />
+        </svg>
+        <p>Open a YouTube video to get started</p>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section class="popup-section">
+      <h3 class="section-label">Settings</h3>
+      <div class="setting-row">
+        <label for="preferred-quality">Default Quality</label>
+        <select id="preferred-quality">
+          <option value="360p">360p</option>
+          <option value="480p">480p</option>
+          <option value="720p">720p</option>
+          <option value="1080p" selected>1080p</option>
+          <option value="1440p">1440p</option>
+          <option value="2160p">4K</option>
+        </select>
+      </div>
+      <div class="setting-row">
+        <label for="backend-url">Backend URL</label>
+        <input type="text" id="backend-url" value="http://localhost:3000/api" placeholder="http://localhost:3000/api">
+      </div>
+      <button id="save-settings-btn" class="popup-btn secondary">Save Settings</button>
+    </section>
+
+    <!-- Download History -->
+    <section class="popup-section">
+      <div class="section-header">
+        <h3 class="section-label">Recent Downloads</h3>
+        <button id="clear-history-btn" class="popup-btn-text">Clear All</button>
+      </div>
+      <div id="history-list" class="history-list">
+        <p class="empty-history">No downloads yet</p>
+      </div>
+    </section>
+
+    <!-- Footer -->
+    <footer class="popup-footer">
+      <span>Shortcut: <kbd>Alt+D</kbd></span>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+
+</html>

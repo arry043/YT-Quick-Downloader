@@ -1,0 +1,36 @@
+/**
+ * YT Quick Download — Server Constants
+ */
+
+module.exports = {
+  VIDEO_ID_REGEX: /^[a-zA-Z0-9_-]{11}$/,
+
+  // yt-dlp format filter for common qualities
+  QUALITY_MAP: {
+    '2160p': 'bestvideo[height<=2160]+bestaudio/best[height<=2160]',
+    '1440p': 'bestvideo[height<=1440]+bestaudio/best[height<=1440]',
+    '1080p': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]',
+    '720p':  'bestvideo[height<=720]+bestaudio/best[height<=720]',
+    '480p':  'bestvideo[height<=480]+bestaudio/best[height<=480]',
+    '360p':  'bestvideo[height<=360]+bestaudio/best[height<=360]',
+  },
+
+  AUDIO_QUALITY_MAP: {
+    '320kbps': 'bestaudio',
+    '128kbps': 'worstaudio',
+  },
+
+  // yt-dlp error patterns for known edge cases
+  ERROR_PATTERNS: {
+    AGE_RESTRICTED:  /Sign in to confirm your age/i,
+    LIVE_STREAM:     /is a live event/i,
+    UNAVAILABLE:     /Video unavailable|This video is not available/i,
+    PRIVATE:         /Private video|This video is private/i,
+    PREMIUM:         /requires payment|premium/i,
+    REGION_BLOCKED:  /not available in your country|geo.?restrict/i,
+    REMOVED:         /been removed|no longer available/i,
+  },
+
+  // Cache TTL for format data (5 minutes)
+  FORMAT_CACHE_TTL: 5 * 60 * 1000,
+};

@@ -1,0 +1,72 @@
+{
+    "manifest_version": 3,
+    "name": "YT Quick Download",
+    "version": "1.0.0",
+    "description": "Download YouTube videos in multiple formats and qualities directly from the YouTube watch page.",
+    "author": "YT Quick Download",
+
+    "icons": {
+        "16": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
+        "48": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
+        "128": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png"
+    },
+
+    "permissions": ["activeTab", "scripting", "downloads", "storage", "tabs"],
+
+    "host_permissions": ["*://*.youtube.com/*", "http://localhost:3000/*"],
+
+    "background": {
+        "service_worker": "background/service-worker.js",
+        "type": "module"
+    },
+
+    "content_scripts": [
+        {
+            "matches": ["*://*.youtube.com/*"],
+            "js": [
+                "utils/constants.js",
+                "utils/messaging.js",
+                "utils/storage.js",
+                "content/detector.js",
+                "content/injector.js",
+                "content/content.js"
+            ],
+            "css": ["content/styles.css"],
+            "run_at": "document_idle"
+        }
+    ],
+
+    "action": {
+        "default_popup": "popup/popup.html",
+        "default_icon": {
+            "16": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
+            "48": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
+            "128": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png"
+        },
+        "default_title": "YT Quick Download"
+    },
+
+    "commands": {
+        "download-video": {
+            "suggested_key": {
+                "default": "Alt+D",
+                "mac": "Alt+D"
+            },
+            "description": "Open download modal for current video"
+        }
+    },
+
+    "content_security_policy": {
+        "extension_pages": "script-src 'self'; object-src 'self';"
+    },
+
+    "web_accessible_resources": [
+        {
+            "resources": [
+                "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
+                "icons/icon.png"
+            ],
+            "matches": ["<all_urls>"]
+        }
+    ]
+}
