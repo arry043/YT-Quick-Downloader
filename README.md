@@ -35,7 +35,7 @@ A production-ready Chrome Extension (Manifest V3) that injects a download button
 └─────────────────────────────────────────┘
 ```
 
-## Prerequisites
+## Prerequisite
 
 | Tool | Version | Install |
 |------|---------|---------|
