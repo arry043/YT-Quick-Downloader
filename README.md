@@ -260,7 +260,7 @@ pm2 startup
 - Input sanitization on all parameters
 - Helmet security headers enabled
 
-## Disclaimer
+## Disclaimerr
 
 This tool is intended for educational purposes and for downloading content you have the right to download. Downloading YouTube videos may violate YouTube's Terms of Service. Use responsibly.
 
