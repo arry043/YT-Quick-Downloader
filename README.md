@@ -81,7 +81,7 @@ YT-Quick-Download/
 
 ## Setup Guide
 
-### 1. Install Prerequisites
+### 1. Install Prerequisites..
 
 ```bash
 # macOS
