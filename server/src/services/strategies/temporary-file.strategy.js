@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const streamService = require('../stream.service');
 const processManager = require('../process-manager.service');
-const { getYtdlpAuthArgs } = require('../ytdlp.service');
+const { buildAnonymousYtdlpArgs, buildSanitizedYtdlpEnv } = require('../ytdlp.service');
 const logger = require('../../utils/logger');
 const {
   QUALITY_MAP,
@@ -91,8 +91,8 @@ async function executeTemporaryFile({
     contentType = 'video/mp4';
   }
 
-  args.unshift(...getYtdlpAuthArgs());
   args.push(url);
+  const finalArgs = buildAnonymousYtdlpArgs(args);
 
   const ytdlpPath = getYtdlpPath();
   logger.info(`[temporary-file] Running fallback: video=${videoId}, type=${type}, quality=${quality}`);
@@ -105,7 +105,9 @@ async function executeTemporaryFile({
       return;
     }
 
-    const proc = processManager.spawnManaged(ytdlpPath, args);
+    const proc = processManager.spawnManaged(ytdlpPath, finalArgs, {
+      env: buildSanitizedYtdlpEnv(),
+    });
     entry.addChild(proc);
 
     const stderr = processManager.createBoundedStderr(4096);

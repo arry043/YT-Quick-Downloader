@@ -11,7 +11,6 @@
  */
 
 const { spawn } = require('child_process');
-const fs = require('fs');
 const path = require('path');
 const logger = require('../utils/logger');
 const { ERROR_PATTERNS, FORMAT_CACHE_TTL } = require('../utils/constants');
@@ -21,18 +20,6 @@ const { normalizeVideoCodec, normalizeAudioCodec } = require('./media/codec-comp
 // In-memory cache for format data
 const formatCache = new Map();
 
-const ALLOWED_COOKIE_BROWSERS = new Set([
-  'chrome',
-  'chromium',
-  'brave',
-  'edge',
-  'firefox',
-  'opera',
-  'safari',
-  'vivaldi',
-  'whale',
-]);
-
 /**
  * Get the yt-dlp binary path.
  */
@@ -41,21 +28,34 @@ function getYtdlpPath() {
 }
 
 /**
- * Build optional user-configured yt-dlp cookie arguments.
+ * Build anonymous-only yt-dlp arguments.
+ * Always includes --ignore-config so external yt-dlp config files cannot
+ * enable browser cookie extraction or Keychain access.
  */
-function getYtdlpAuthArgs() {
-  const args = [];
-  const cookiesFile = (process.env.YTDLP_COOKIES_FILE || '').trim();
-  if (cookiesFile && fs.existsSync(cookiesFile)) {
-    args.push('--cookies', cookiesFile);
-    return args;
+function buildAnonymousYtdlpArgs(args = []) {
+  const sanitized = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--cookies' || arg === '--cookies-from-browser') {
+      i += 1; // skip value
+      continue;
+    }
+    if (typeof arg === 'string' && (arg.startsWith('--cookies=') || arg.startsWith('--cookies-from-browser='))) {
+      continue;
+    }
+    sanitized.push(arg);
   }
+  if (!sanitized.includes('--ignore-config')) {
+    sanitized.unshift('--ignore-config');
+  }
+  return sanitized;
+}
 
-  const browser = (process.env.YTDLP_COOKIES_FROM_BROWSER || '').trim().toLowerCase();
-  if (browser && ALLOWED_COOKIE_BROWSERS.has(browser)) {
-    args.push('--cookies-from-browser', browser);
-  }
-  return args;
+function buildSanitizedYtdlpEnv() {
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+  delete env.YTDLP_COOKIES_FROM_BROWSER;
+  delete env.YTDLP_COOKIES_FILE;
+  return env;
 }
 
 /**
@@ -74,12 +74,12 @@ function runYtdlp(args, { signal } = {}) {
     }
 
     const ytdlpPath = getYtdlpPath();
-    const finalArgs = [...getYtdlpAuthArgs(), ...args];
+    const finalArgs = buildAnonymousYtdlpArgs(args);
     logger.debug(`Running: ${ytdlpPath} ${finalArgs.join(' ')}`);
 
     const proc = processManager.spawnManaged(ytdlpPath, finalArgs, {
       timeout: 60000,
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      env: buildSanitizedYtdlpEnv(),
     });
 
     let stdout = '';
@@ -146,10 +146,10 @@ function detectKnownError(errorText) {
     if (pattern.test(errorText)) {
       const messages = {
         BOT_CHECK:       {
-          message: 'YouTube requested sign-in verification ("not a bot"). Set YTDLP_COOKIES_FROM_BROWSER=chrome (or YTDLP_COOKIES_FILE=/path/to/cookies.txt) in server/.env and restart the server.',
+          message: 'YouTube temporarily blocked anonymous access for this video (bot verification required). Publicly accessible videos work without sign-in; please try again later or try another video.',
           statusCode: 403,
         },
-        AGE_RESTRICTED:  { message: 'This video is age-restricted. Authentication required.', statusCode: 403 },
+        AGE_RESTRICTED:  { message: 'This video is age-restricted and cannot be downloaded anonymously.', statusCode: 403 },
         LIVE_STREAM:     { message: 'Live streams cannot be downloaded.', statusCode: 400 },
         UNAVAILABLE:     { message: 'This video is unavailable.', statusCode: 404 },
         PRIVATE:         { message: 'This video is private.', statusCode: 403 },
@@ -510,4 +510,4 @@ async function getRawInfo(videoId, { signal } = {}) {
   return info;
 }
 
-module.exports = { getFormats, getRawInfo, getInfo, getYtdlpPath, getYtdlpAuthArgs, getFormatFilesize, parseFormats, detectKnownError };
+module.exports = { getFormats, getRawInfo, getInfo, getYtdlpPath, buildAnonymousYtdlpArgs, buildSanitizedYtdlpEnv, getFormatFilesize, parseFormats, detectKnownError };

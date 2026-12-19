@@ -101,29 +101,15 @@ test('Phase 6: native-helper handles ping, capabilities, and rejects path traver
   assert.throws(() => nativeEngine.resolveSafePath('../../etc/passwd'), /forbidden/i);
 });
 
-test('Phase 6: ytdlp detectKnownError classifies bot-check and validates cookie browser allowlist', () => {
+test('Phase 6: ytdlp detectKnownError classifies bot-check cleanly without credential prompts', () => {
   const ytdlpService = require('../src/services/ytdlp.service');
   const detected = ytdlpService.detectKnownError(
-    "ERROR: [youtube] gJdH8Jm76CA: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"
+    "ERROR: [youtube] gJdH8Jm76CA: Sign in to confirm you're not a bot."
   );
   assert.ok(detected);
   assert.equal(detected.statusCode, 403);
-  assert.match(detected.message, /YTDLP_COOKIES_FROM_BROWSER/);
-
-  const prevBrowser = process.env.YTDLP_COOKIES_FROM_BROWSER;
-  const prevFile = process.env.YTDLP_COOKIES_FILE;
-  delete process.env.YTDLP_COOKIES_FILE;
-  try {
-    process.env.YTDLP_COOKIES_FROM_BROWSER = 'chrome';
-    assert.deepEqual(ytdlpService.getYtdlpAuthArgs(), ['--cookies-from-browser', 'chrome']);
-    process.env.YTDLP_COOKIES_FROM_BROWSER = 'chrome;rm -rf /';
-    assert.deepEqual(ytdlpService.getYtdlpAuthArgs(), []);
-  } finally {
-    if (prevBrowser === undefined) delete process.env.YTDLP_COOKIES_FROM_BROWSER;
-    else process.env.YTDLP_COOKIES_FROM_BROWSER = prevBrowser;
-    if (prevFile === undefined) delete process.env.YTDLP_COOKIES_FILE;
-    else process.env.YTDLP_COOKIES_FILE = prevFile;
-  }
+  assert.match(detected.message, /anonymous access|bot verification/i);
+  assert.doesNotMatch(detected.message, /cookies|keychain|password/i);
 });
 
 test('Phase 6: POST /api/video/estimate returns route and estimates', async () => {

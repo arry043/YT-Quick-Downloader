@@ -79,3 +79,28 @@ test('Phase 7: resolveDownloadPlan defaults to original (no transcode) for 4K AV
   // Prefers VP9 (format 315) over AV1 (format 401) at equal 4K60 tier
   assert.equal(plan.videoFormat.format_id, '315');
 });
+
+test('Phase 7: yt-dlp invocations always include --ignore-config and never pass cookie/credential args', () => {
+  const ytdlpService = require('../src/services/ytdlp.service');
+  const prevBrowser = process.env.YTDLP_COOKIES_FROM_BROWSER;
+  const prevFile = process.env.YTDLP_COOKIES_FILE;
+  process.env.YTDLP_COOKIES_FROM_BROWSER = 'chrome';
+  process.env.YTDLP_COOKIES_FILE = '/tmp/fake-cookies.txt';
+
+  try {
+    const args = ytdlpService.buildAnonymousYtdlpArgs([
+      '-J', '--no-playlist', '--cookies-from-browser', 'chrome', '--cookies=/tmp/x', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    ]);
+    assert.ok(args.includes('--ignore-config'));
+    assert.equal(args.some((a) => String(a).includes('--cookies')), false);
+
+    const env = ytdlpService.buildSanitizedYtdlpEnv();
+    assert.equal('YTDLP_COOKIES_FROM_BROWSER' in env, false);
+    assert.equal('YTDLP_COOKIES_FILE' in env, false);
+  } finally {
+    if (prevBrowser === undefined) delete process.env.YTDLP_COOKIES_FROM_BROWSER;
+    else process.env.YTDLP_COOKIES_FROM_BROWSER = prevBrowser;
+    if (prevFile === undefined) delete process.env.YTDLP_COOKIES_FILE;
+    else process.env.YTDLP_COOKIES_FILE = prevFile;
+  }
+});
