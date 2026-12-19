@@ -13,6 +13,12 @@ const downloadRateLimiter = createDownloadRateLimiter();
 // GET /api/video/formats/:videoId — Available download formats
 router.get('/formats/:videoId', validateVideoId, videoController.getFormats);
 
+// POST /api/video/download-ticket — Issue short-lived single-purpose download ticket
+router.post('/download-ticket', videoController.issueDownloadTicket);
+
+// POST /api/video/download/:requestId/cancel — Cancel an active/pending download
+router.post('/download/:requestId/cancel', videoController.cancelDownload);
+
 // GET /api/video/download/:videoId — Stream download
 router.head('/download/:videoId', validateVideoId, videoController.downloadVideoHead);
 router.get('/download/:videoId', downloadRateLimiter, validateVideoId, videoController.downloadVideo);

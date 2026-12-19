@@ -8,6 +8,7 @@
 const YTQD_Injector = (() => {
     let _currentVideoId = null;
     let _currentVideoTitle = null;
+    let _currentVideoThumbnail = null;
     let _observer = null;
     let _modalVisible = false;
     const _formatById = new Map();
@@ -26,7 +27,7 @@ const YTQD_Injector = (() => {
         showToastNotifications: true,
         autoSelectBestQuality: false,
     };
-    const PROGRESS_POLL_FAST_MS = 1000;
+    const PROGRESS_POLL_FAST_MS = 750;
     const PROGRESS_POLL_IDLE_MS = 4000;
 
     // ── Helpers ──
@@ -255,8 +256,9 @@ const YTQD_Injector = (() => {
     function showModal(data) {
         removeModal(); // Remove any existing modal
         _formatById.clear();
-        // Store the video title for download filename
+        // Store the video title and thumbnail for download history
         if (data.title) _currentVideoTitle = data.title;
+        if (data.thumbnail) _currentVideoThumbnail = data.thumbnail;
 
         const overlay = document.createElement("div");
         overlay.id = YTQD_CONSTANTS.DOM.MODAL_ID;
@@ -525,18 +527,21 @@ const YTQD_Injector = (() => {
         showToast("Preparing download... please wait", "info");
 
         const clientId = YTQD_CONSTANTS.generateClientId();
+        const attemptId = YTQD_CONSTANTS.generateAttemptId();
         updateDownloadProgress({
             download: {
                 clientId,
+                attemptId,
                 downloadId: clientId,
                 chromeDownloadId: null,
                 videoId: _currentVideoId,
                 formatId: format.formatId,
                 title: _currentVideoTitle || "video",
+                thumbnail: _currentVideoThumbnail || "",
                 quality: format.quality,
                 type: format.type,
                 format: format.ext,
-                progress: 5,
+                progress: null,
                 bytesReceived: 0,
                 totalBytes: 0,
                 speedBps: 0,
@@ -548,23 +553,25 @@ const YTQD_Injector = (() => {
         });
 
         try {
-            const startPromise = YTQD_Messaging.sendToBackground(
+            await YTQD_Messaging.sendToBackground(
                 YTQD_CONSTANTS.MSG.START_DOWNLOAD,
                 {
                     clientId,
+                    attemptId,
                     videoId: _currentVideoId,
                     formatId: format.formatId,
                     quality: format.quality,
                     ext: format.ext,
                     title: _currentVideoTitle || "video",
+                    thumbnail: _currentVideoThumbnail || "",
                     type: format.type,
                 },
             );
-            await withTimeout(startPromise, 65000, "Background start timeout");
 
-            // Download started successfully
+            // Download initiated successfully
             itemEl.classList.remove("ytqd-preparing");
             itemEl.classList.add("ytqd-downloading-active");
+            itemEl.setAttribute("aria-disabled", "false");
             itemEl.setAttribute(
                 "title",
                 "Downloading... (Check Chrome Downloads)",
@@ -744,18 +751,43 @@ const YTQD_Injector = (() => {
         const listEl = newRoot.querySelector(".ytqd-download-list");
         listEl.addEventListener("click", (e) => {
             const cancelBtn = e.target.closest(".ytqd-download-cancel");
-            if (!cancelBtn) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const cid = cancelBtn.getAttribute("data-client-id") || "";
-            const didRaw = cancelBtn.getAttribute("data-download-id");
-            const did = didRaw && /^\d+$/.test(didRaw) ? Number(didRaw) : null;
-            YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.CANCEL_DOWNLOAD, {
-                clientId: cid,
-                chromeDownloadId: did,
-            }).catch((err) => {
-                console.warn("[YTQD] Failed to cancel download:", err.message);
-            });
+            if (cancelBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                const cid = cancelBtn.getAttribute("data-client-id") || "";
+                const didRaw = cancelBtn.getAttribute("data-download-id");
+                const did = didRaw && /^\d+$/.test(didRaw) ? Number(didRaw) : null;
+                YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.CANCEL_DOWNLOAD, {
+                    clientId: cid,
+                    chromeDownloadId: did,
+                }).catch((err) => {
+                    console.warn("[YTQD] Failed to cancel download:", err.message);
+                });
+                return;
+            }
+            const pauseBtn = e.target.closest(".ytqd-download-pause");
+            if (pauseBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                const did = Number(pauseBtn.getAttribute("data-download-id"));
+                if (Number.isFinite(did)) {
+                    YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.PAUSE_DOWNLOAD, {
+                        chromeDownloadId: did,
+                    }).catch(() => {});
+                }
+                return;
+            }
+            const resumeBtn = e.target.closest(".ytqd-download-resume");
+            if (resumeBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                const did = Number(resumeBtn.getAttribute("data-download-id"));
+                if (Number.isFinite(did)) {
+                    YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.RESUME_DOWNLOAD, {
+                        chromeDownloadId: did,
+                    }).catch(() => {});
+                }
+            }
         });
 
         _downloadWidget = {
@@ -889,14 +921,16 @@ const YTQD_Injector = (() => {
         const totalBytesRaw = toNumber(raw.totalBytes, 0);
         const totalBytes = totalBytesRaw > 0 ? totalBytesRaw : 0;
 
-        let progress = toNumber(raw.progress, 0);
+        let progress = null;
         if (totalBytes > 0) {
-            progress = (bytesReceived / totalBytes) * 100;
+            progress = Math.min(100, Math.max(0, (bytesReceived / totalBytes) * 100));
+        } else if (raw.progress !== null && raw.progress !== undefined && Number.isFinite(Number(raw.progress))) {
+            progress = Math.min(100, Math.max(0, Number(raw.progress)));
         }
-        progress = Math.min(100, Math.max(0, progress));
 
         return {
             clientId: raw.clientId || downloadId,
+            attemptId: raw.attemptId || "",
             downloadId,
             chromeDownloadId:
                 typeof raw.chromeDownloadId === "number"
@@ -905,6 +939,7 @@ const YTQD_Injector = (() => {
                       ? Number(raw.downloadId)
                       : null,
             title: raw.title || raw.filename || "Video",
+            thumbnail: raw.thumbnail || "",
             quality: raw.quality || "—",
             type: raw.type || "video",
             format: raw.format || raw.ext || "",
@@ -913,11 +948,13 @@ const YTQD_Injector = (() => {
             totalBytes,
             progress,
             speedBps: Math.max(0, toNumber(raw.speedBps ?? raw.speed, 0)),
-            etaSeconds: Number.isFinite(Number(raw.etaSeconds ?? raw.eta))
+            etaSeconds: raw.etaSeconds !== null && raw.etaSeconds !== undefined && Number.isFinite(Number(raw.etaSeconds ?? raw.eta))
                 ? Number(raw.etaSeconds ?? raw.eta)
                 : null,
             state: raw.state || "in_progress",
             status: raw.status || "",
+            paused: Boolean(raw.paused),
+            canResume: Boolean(raw.canResume),
             startTime: toNumber(raw.startTime ?? raw.createdAt, Date.now()),
         };
     }
@@ -1008,7 +1045,6 @@ const YTQD_Injector = (() => {
         );
         widget.count.textContent = String(downloads.length);
 
-        let aggregateProgress = 0;
         const totalKnownBytes = downloads.reduce(
             (sum, d) => sum + (d.totalBytes > 0 ? d.totalBytes : 0),
             0,
@@ -1017,17 +1053,12 @@ const YTQD_Injector = (() => {
             (sum, d) => sum + (d.totalBytes > 0 ? d.bytesReceived : 0),
             0,
         );
-        if (totalKnownBytes > 0) {
-            aggregateProgress = (receivedKnownBytes / totalKnownBytes) * 100;
-        } else {
-            aggregateProgress =
-                downloads.reduce((sum, d) => sum + d.progress, 0) /
-                downloads.length;
-        }
-        aggregateProgress = Math.min(100, Math.max(0, aggregateProgress));
+        const aggregateProgress = totalKnownBytes > 0
+            ? Math.min(100, Math.max(0, (receivedKnownBytes / totalKnownBytes) * 100))
+            : null;
 
-        const strokeOffset =
-            widget.ringCircumference * (1 - aggregateProgress / 100);
+        const ringPct = aggregateProgress !== null ? aggregateProgress : 35;
+        const strokeOffset = widget.ringCircumference * (1 - ringPct / 100);
         widget.ringProgress.style.strokeDashoffset = `${strokeOffset}`;
 
         const totalSpeedBps = downloads.reduce(
@@ -1042,56 +1073,123 @@ const YTQD_Injector = (() => {
         ).length;
         const pendingCount = downloads.length - activeCount;
 
-        let subtitleText = "";
         if (pendingCount > 0 && activeCount === 0) {
-            subtitleText = `${pendingCount} preparing • Please wait...`;
+            widget.subtitle.textContent = `${pendingCount} preparing • Please wait...`;
+        } else if (aggregateProgress !== null) {
+            widget.subtitle.textContent = `${downloads.length} active • ${Math.round(aggregateProgress)}% • ${formatSpeed(totalSpeedBps)}`;
         } else {
-            subtitleText = `${downloads.length} active • ${Math.round(aggregateProgress)}% • ${formatSpeed(totalSpeedBps)}`;
+            widget.subtitle.textContent = `${downloads.length} active • ${formatSpeed(totalSpeedBps)}`;
         }
-        widget.subtitle.textContent = subtitleText;
 
-        widget.list.innerHTML = downloads
-            .map((d) => {
-                const isPending =
-                    d.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING ||
-                    d.downloadId.toString().startsWith("pending") ||
-                    d.chromeDownloadId === null;
-                const sizeText = isPending
-                    ? "Processing on server..."
-                    : d.totalBytes > 0
-                      ? `${formatFileSize(d.bytesReceived)} / ${formatFileSize(d.totalBytes)}`
-                      : `${formatFileSize(d.bytesReceived)} / Unknown`;
+        // Targeted DOM updates: reuse existing rows by data-client-id
+        const desiredIds = downloads.map((d) => d.clientId);
+        const existingRows = Array.from(widget.list.querySelectorAll(".ytqd-download-row"));
+        const existingIds = existingRows.map((el) => el.getAttribute("data-client-id"));
+        const sameOrder = existingIds.length === desiredIds.length && existingIds.every((id, i) => id === desiredIds[i]);
 
-                const speedText = isPending
-                    ? "Downloading/Merging..."
-                    : formatSpeed(d.speedBps);
-                const etaText = isPending
-                    ? "Please wait"
-                    : `ETA ${formatEta(d.etaSeconds)}`;
-                const progressPercent = isPending ? 100 : d.progress;
+        if (!sameOrder) {
+            widget.list.innerHTML = downloads.map((d) => buildDownloadRowHtml(d)).join("");
+            return;
+        }
 
-                return `
-        <div class="ytqd-download-row">
+        downloads.forEach((d, idx) => {
+            updateDownloadRowElement(existingRows[idx], d);
+        });
+    }
+
+    function getDownloadRowDisplay(d) {
+        const isPending =
+            d.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING ||
+            d.downloadId.toString().startsWith("pending") ||
+            d.chromeDownloadId === null;
+        const isPaused = d.paused || d.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PAUSED;
+        const hasKnownSize = d.totalBytes > 0;
+
+        let percentText = "Preparing";
+        let sizeText = "Preparing download…";
+        let speedText = "";
+        let etaText = "";
+        let isIndeterminate = isPending;
+        let barWidth = 100;
+
+        if (!isPending && isPaused) {
+            percentText = hasKnownSize && d.progress !== null ? `${Math.round(d.progress)}%` : "Paused";
+            sizeText = hasKnownSize
+                ? `${formatFileSize(d.bytesReceived)} / ${formatFileSize(d.totalBytes)}`
+                : `${formatFileSize(d.bytesReceived)} downloaded`;
+            speedText = "Paused";
+            isIndeterminate = false;
+            barWidth = hasKnownSize && d.progress !== null ? d.progress : 0;
+        } else if (!isPending && hasKnownSize && d.progress !== null) {
+            percentText = `${Math.round(d.progress)}%`;
+            sizeText = `${formatFileSize(d.bytesReceived)} / ${formatFileSize(d.totalBytes)}`;
+            speedText = formatSpeed(d.speedBps);
+            etaText = d.etaSeconds !== null ? `${formatEta(d.etaSeconds)} remaining` : "";
+            isIndeterminate = false;
+            barWidth = d.progress;
+        } else if (!isPending) {
+            percentText = "Downloading";
+            sizeText = `${formatFileSize(d.bytesReceived)} downloaded`;
+            speedText = formatSpeed(d.speedBps);
+            etaText = "";
+            isIndeterminate = true;
+            barWidth = 100;
+        }
+
+        return { isPending, isPaused, percentText, sizeText, speedText, etaText, isIndeterminate, barWidth };
+    }
+
+    function buildDownloadRowHtml(d) {
+        const info = getDownloadRowDisplay(d);
+        const metaParts = [d.quality, info.sizeText, info.speedText, info.etaText].filter(Boolean);
+        const pauseResumeBtn = !info.isPending && d.chromeDownloadId !== null && d.canResume
+            ? info.isPaused
+                ? `<button class="ytqd-download-resume" type="button" data-download-id="${d.chromeDownloadId}" title="Resume download">▶</button>`
+                : `<button class="ytqd-download-pause" type="button" data-download-id="${d.chromeDownloadId}" title="Pause download">❚❚</button>`
+            : "";
+
+        return `
+        <div class="ytqd-download-row" data-client-id="${escapeHtml(d.clientId)}">
           <div class="ytqd-download-row-top">
             <span class="ytqd-download-row-title">${escapeHtml(d.title)}</span>
             <div class="ytqd-download-row-actions">
-              <span class="ytqd-download-row-percent">${isPending ? "Preparing" : Math.round(d.progress) + "%"}</span>
+              <span class="ytqd-download-row-percent">${escapeHtml(info.percentText)}</span>
+              ${pauseResumeBtn}
               <button class="ytqd-download-cancel" type="button" data-client-id="${escapeHtml(d.clientId)}" data-download-id="${d.chromeDownloadId ?? ""}" title="Cancel download">&times;</button>
             </div>
           </div>
           <div class="ytqd-download-row-meta">
-            <span>${escapeHtml(d.quality)}</span>
-            <span>${escapeHtml(sizeText)}</span>
-            <span>${escapeHtml(speedText)}</span>
-            <span>${escapeHtml(etaText)}</span>
+            ${metaParts.map((part) => `<span>${escapeHtml(part)}</span>`).join("")}
           </div>
-          <div class="ytqd-download-row-bar${isPending ? " ytqd-bar-pulse" : ""}">
-            <span style="width:${Math.min(100, Math.max(0, progressPercent)).toFixed(2)}%"></span>
+          <div class="ytqd-download-row-bar${info.isIndeterminate ? " ytqd-bar-pulse" : ""}">
+            <span style="width:${Math.min(100, Math.max(0, info.barWidth)).toFixed(2)}%"></span>
           </div>
-        </div>
-      `;
-            })
-            .join("");
+        </div>`;
+    }
+
+    function updateDownloadRowElement(rowEl, d) {
+        if (!rowEl) return;
+        const info = getDownloadRowDisplay(d);
+        const percentEl = rowEl.querySelector(".ytqd-download-row-percent");
+        if (percentEl) percentEl.textContent = info.percentText;
+
+        const cancelBtn = rowEl.querySelector(".ytqd-download-cancel");
+        if (cancelBtn) cancelBtn.setAttribute("data-download-id", d.chromeDownloadId ?? "");
+
+        const metaEl = rowEl.querySelector(".ytqd-download-row-meta");
+        if (metaEl) {
+            const metaParts = [d.quality, info.sizeText, info.speedText, info.etaText].filter(Boolean);
+            metaEl.innerHTML = metaParts.map((part) => `<span>${escapeHtml(part)}</span>`).join("");
+        }
+
+        const barEl = rowEl.querySelector(".ytqd-download-row-bar");
+        if (barEl) {
+            barEl.classList.toggle("ytqd-bar-pulse", info.isIndeterminate);
+            const spanEl = barEl.querySelector("span");
+            if (spanEl) {
+                spanEl.style.width = `${Math.min(100, Math.max(0, info.barWidth)).toFixed(2)}%`;
+            }
+        }
     }
 
     // ── MutationObserver (re-inject if YouTube rebuilds DOM) ──
@@ -1151,7 +1249,8 @@ const YTQD_Injector = (() => {
             .filter(
                 (h) =>
                     h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING ||
-                    h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.DOWNLOADING,
+                    h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.DOWNLOADING ||
+                    h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PAUSED,
             )
             .map((h) => ({
                 ...h,

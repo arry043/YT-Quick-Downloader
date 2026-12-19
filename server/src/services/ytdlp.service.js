@@ -14,6 +14,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const logger = require('../utils/logger');
 const { ERROR_PATTERNS, FORMAT_CACHE_TTL } = require('../utils/constants');
+const processManager = require('./process-manager.service');
 
 // In-memory cache for format data
 const formatCache = new Map();
@@ -30,27 +31,54 @@ function getYtdlpPath() {
  * @param {string[]} args
  * @returns {Promise<string>}
  */
-function runYtdlp(args) {
+function runYtdlp(args, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Cancelled by client');
+      err.isCancelled = true;
+      err.statusCode = 499;
+      reject(err);
+      return;
+    }
+
     const ytdlpPath = getYtdlpPath();
     logger.debug(`Running: ${ytdlpPath} ${args.join(' ')}`);
 
-    const proc = spawn(ytdlpPath, args, {
+    const proc = processManager.spawnManaged(ytdlpPath, args, {
       timeout: 60000,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     });
 
     let stdout = '';
-    let stderr = '';
+    const stderr = processManager.createBoundedStderr(4096);
+    let settled = false;
+
+    const onAbort = () => {
+      processManager.terminateProcess(proc).catch(() => {});
+      if (!settled) {
+        settled = true;
+        const err = new Error('Cancelled by client');
+        err.isCancelled = true;
+        err.statusCode = 499;
+        reject(err);
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-    proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    proc.stderr.on('data', (chunk) => { stderr.append(chunk); });
 
     proc.on('close', (code) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       if (code === 0) {
         resolve(stdout);
       } else {
-        const errorMsg = stderr || stdout || `yt-dlp exited with code ${code}`;
+        const errorMsg = stderr.get() || stdout || `yt-dlp exited with code ${code}`;
         // Check for known error patterns
         const knownError = detectKnownError(errorMsg);
         if (knownError) {
@@ -65,6 +93,9 @@ function runYtdlp(args) {
     });
 
     proc.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       if (err.code === 'ENOENT') {
         reject(new Error('yt-dlp not found. Please install yt-dlp: pip install yt-dlp'));
       } else {
@@ -393,4 +424,45 @@ async function getFormatFilesize(videoId, formatId) {
   return totalSize > 0 ? totalSize : null;
 }
 
-module.exports = { getFormats, getInfo, getYtdlpPath, getFormatFilesize, parseFormats, detectKnownError };
+/**
+ * Get raw yt-dlp info JSON (cached for FORMAT_CACHE_TTL).
+ * @param {string} videoId
+ * @param {{ signal?: AbortSignal }} options
+ * @returns {Promise<Object>}
+ */
+async function getRawInfo(videoId, { signal } = {}) {
+  const cached = formatCache.get(videoId);
+  if (cached && cached.raw && Date.now() - cached.time < FORMAT_CACHE_TTL) {
+    logger.debug(`Raw info cache hit for video: ${videoId}`);
+    return cached.raw;
+  }
+
+  const url = `https://www.youtube.com/watch?v=${videoId}`;
+  const rawJson = await runYtdlp([
+    '-J',
+    '--no-playlist',
+    '--no-warnings',
+    url,
+  ], { signal });
+
+  let info;
+  try {
+    info = JSON.parse(rawJson);
+  } catch (parseErr) {
+    throw new Error(`Failed to parse yt-dlp metadata JSON: ${parseErr.message}`);
+  }
+
+  const result = parseFormats(info);
+  formatCache.set(videoId, { data: result, raw: info, time: Date.now() });
+
+  if (formatCache.size > 50) {
+    const entries = [...formatCache.entries()].sort((a, b) => a[1].time - b[1].time);
+    for (let i = 0; i < entries.length - 30; i++) {
+      formatCache.delete(entries[i][0]);
+    }
+  }
+
+  return info;
+}
+
+module.exports = { getFormats, getRawInfo, getInfo, getYtdlpPath, getFormatFilesize, parseFormats, detectKnownError };

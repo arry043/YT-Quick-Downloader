@@ -303,6 +303,17 @@ body {
   color: #8ecfff;
 }
 
+.history-status.paused {
+  background: rgba(255, 167, 38, 0.2);
+  color: #ffb74d;
+}
+
+.history-action-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .history-action-btn {
   background: #252538;
   border: 1px solid #383854;

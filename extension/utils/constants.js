@@ -22,6 +22,11 @@ const YTQD_CONSTANTS = {
     DOWNLOAD_ERROR:    'DOWNLOAD_ERROR',
     HISTORY_UPDATED:   'HISTORY_UPDATED',
     CANCEL_DOWNLOAD:   'CANCEL_DOWNLOAD',
+    PAUSE_DOWNLOAD:    'PAUSE_DOWNLOAD',
+    RESUME_DOWNLOAD:   'RESUME_DOWNLOAD',
+    OPEN_FILE:         'OPEN_FILE',
+    SHOW_IN_FOLDER:    'SHOW_IN_FOLDER',
+    REMOVE_HISTORY_ITEM: 'REMOVE_HISTORY_ITEM',
     RETRY_DOWNLOAD:    'RETRY_DOWNLOAD',
     GET_ACTIVE_DOWNLOADS: 'GET_ACTIVE_DOWNLOADS',
     GET_HISTORY:       'GET_HISTORY',
@@ -73,6 +78,7 @@ const YTQD_CONSTANTS = {
   DOWNLOAD_STATUS: {
     PREPARING:   'preparing',
     DOWNLOADING: 'downloading',
+    PAUSED:      'paused',
     COMPLETED:   'completed',
     FAILED:      'failed',
     CANCELLED:   'cancelled',
@@ -87,6 +93,10 @@ const YTQD_CONSTANTS = {
 
   generateClientId() {
     return `ytqd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  },
+
+  generateAttemptId() {
+    return `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   },
 
   isSupportedYouTubeUrl(url) {

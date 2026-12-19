@@ -13,6 +13,7 @@ const apiKeyAuth = require('./middleware/auth');
 const errorHandler = require('./middleware/errorHandler');
 const videoRoutes = require('./routes/video.routes');
 const healthRoutes = require('./routes/health.routes');
+const processManager = require('./services/process-manager.service');
 
 const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -68,6 +69,8 @@ app.use((req, res) => {
 app.use(errorHandler);
 
 if (require.main === module) {
+  processManager.cleanupOrphanTempDirs();
+
   const server = app.listen(PORT, () => {
     logger.info(`🚀 YT Quick Download server running on http://localhost:${PORT}`);
     logger.info(`   Environment: ${process.env.NODE_ENV || 'development'}`);
@@ -77,13 +80,19 @@ if (require.main === module) {
   });
 
   // ── Graceful Shutdown ──
-  function shutdown(signal) {
+  async function shutdown(signal) {
     logger.info(`${signal} received. Shutting down gracefully...`);
+    const forceTimer = setTimeout(() => { process.exit(1); }, 10000);
+    try {
+      await processManager.terminateAll();
+    } catch (err) {
+      logger.warn(`Error terminating active downloads: ${err.message}`);
+    }
     server.close(() => {
+      clearTimeout(forceTimer);
       logger.info('Server closed.');
       process.exit(0);
     });
-    setTimeout(() => { process.exit(1); }, 10000);
   }
 
   process.on('SIGINT', () => shutdown('SIGINT'));

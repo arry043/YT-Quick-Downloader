@@ -1,0 +1,401 @@
+/**
+ * YT Quick Download — Process & Request Lifecycle Manager
+ *
+ * Manages active download requests, child processes (yt-dlp, ffmpeg),
+ * process-group termination (SIGTERM -> bounded grace -> SIGKILL),
+ * pre-ID / pre-registration cancellation tombstones, and concurrency slots.
+ */
+
+const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const logger = require('../utils/logger');
+const { MAX_CONCURRENT_DOWNLOADS, PROCESS_KILL_GRACE_MS } = require('../utils/constants');
+
+const MAX_ACTIVE_REQUESTS = 200;
+const TOMBSTONE_TTL_MS = 2 * 60 * 1000;
+const ORPHAN_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+const activeRequests = new Map();
+const cancelledTombstones = new Map();
+let activeDownloadCount = 0;
+
+function getMaxConcurrentDownloads() {
+  const parsed = parseInt(process.env.MAX_CONCURRENT_DOWNLOADS, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : MAX_CONCURRENT_DOWNLOADS;
+}
+
+function getKillGraceMs() {
+  const parsed = parseInt(process.env.PROCESS_KILL_GRACE_MS, 10);
+  return Number.isFinite(parsed) && parsed >= 100 ? parsed : PROCESS_KILL_GRACE_MS;
+}
+
+function getDownloadBaseDir() {
+  const configured = (process.env.DOWNLOAD_DIR || '').trim();
+  if (!configured) return os.tmpdir();
+  return path.resolve(configured);
+}
+
+function hashOwnerToken(token) {
+  if (!token) return 'public';
+  return crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
+}
+
+function pruneTombstones() {
+  const now = Date.now();
+  for (const [id, entry] of cancelledTombstones.entries()) {
+    if (now - entry.createdAt > TOMBSTONE_TTL_MS) {
+      cancelledTombstones.delete(id);
+    }
+  }
+}
+
+/**
+ * Acquire a concurrency slot. Throws 429 if capacity is reached.
+ * Returns an idempotent release function.
+ */
+function acquireSlot() {
+  const maxConcurrent = getMaxConcurrentDownloads();
+  if (activeDownloadCount >= maxConcurrent) {
+    const err = new Error('Server download capacity reached. Please try again shortly.');
+    err.statusCode = 429;
+    err.expose = true;
+    throw err;
+  }
+  activeDownloadCount += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+    }
+  };
+}
+
+function getActiveCount() {
+  return activeDownloadCount;
+}
+
+/**
+ * Spawn a child process in its own process group (on POSIX) with exit tracking.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {Object} options
+ * @returns {import('child_process').ChildProcess}
+ */
+function spawnManaged(command, args, options = {}) {
+  const isPosix = process.platform !== 'win32';
+  const proc = spawn(command, args, {
+    ...options,
+    shell: false,
+    detached: isPosix,
+    env: options.env || { ...process.env, PYTHONIOENCODING: 'utf-8' },
+  });
+
+  proc._ytqdExited = false;
+  proc._ytqdGroup = isPosix;
+
+  const markExited = () => {
+    proc._ytqdExited = true;
+  };
+  proc.once('exit', markExited);
+  proc.once('close', markExited);
+
+  return proc;
+}
+
+/**
+ * Send a signal to a process and its POSIX process group if detached.
+ */
+function sendSignalToProcess(proc, signal) {
+  if (!proc || proc._ytqdExited || typeof proc.pid !== 'number') return;
+  if (proc._ytqdGroup && process.platform !== 'win32') {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch (err) {
+      if (err.code === 'ESRCH') {
+        proc._ytqdExited = true;
+        return;
+      }
+      // Fall back to direct pid kill if group kill fails
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch (err) {
+    if (err.code === 'ESRCH') {
+      proc._ytqdExited = true;
+    }
+  }
+}
+
+/**
+ * Gracefully terminate a child process and all its descendants:
+ * SIGTERM -> bounded wait -> SIGKILL if still alive.
+ * Tracks actual exit/close events rather than proc.killed.
+ */
+function terminateProcess(proc, graceMs = getKillGraceMs()) {
+  if (!proc || proc._ytqdExited || typeof proc.pid !== 'number') {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let killTimer = null;
+    let hardTimer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      proc.removeListener('exit', onExit);
+      proc.removeListener('close', onExit);
+      resolve();
+    };
+
+    const onExit = () => {
+      proc._ytqdExited = true;
+      finish();
+    };
+
+    proc.once('exit', onExit);
+    proc.once('close', onExit);
+
+    sendSignalToProcess(proc, 'SIGTERM');
+
+    killTimer = setTimeout(() => {
+      if (!proc._ytqdExited) {
+        logger.debug(`Escalating to SIGKILL for pid=${proc.pid}`);
+        sendSignalToProcess(proc, 'SIGKILL');
+      }
+      hardTimer = setTimeout(finish, 500);
+    }, graceMs);
+  });
+}
+
+/**
+ * Create a bounded stderr collector (keeps last maxBytes of stderr).
+ */
+function createBoundedStderr(maxBytes = 4096) {
+  let buffer = '';
+  return {
+    append(chunk) {
+      const str = chunk.toString();
+      buffer += str;
+      if (buffer.length > maxBytes) {
+        buffer = buffer.slice(buffer.length - maxBytes);
+      }
+    },
+    get() {
+      return buffer.trim();
+    },
+  };
+}
+
+/**
+ * Register an active download request.
+ * Throws if the requestId is already active (duplicate prevention)
+ * or was already cancelled before registration.
+ */
+function registerRequest(requestId, { videoId, ownerToken, cancelToken } = {}) {
+  pruneTombstones();
+
+  if (requestId && cancelledTombstones.has(requestId)) {
+    const tombstone = cancelledTombstones.get(requestId);
+    cancelledTombstones.delete(requestId);
+    const err = new Error('Download was cancelled before startup.');
+    err.statusCode = 499;
+    err.isCancelled = true;
+    err.expose = true;
+    if (!tombstone.ownerHash || tombstone.ownerHash === hashOwnerToken(ownerToken)) {
+      throw err;
+    }
+  }
+
+  if (requestId && activeRequests.has(requestId)) {
+    const err = new Error('Duplicate download request is already in progress.');
+    err.statusCode = 409;
+    err.expose = true;
+    throw err;
+  }
+
+  if (activeRequests.size >= MAX_ACTIVE_REQUESTS) {
+    const oldestKey = activeRequests.keys().next().value;
+    if (oldestKey) {
+      const oldest = activeRequests.get(oldestKey);
+      if (oldest && Date.now() - oldest.createdAt > 30 * 60 * 1000) {
+        activeRequests.delete(oldestKey);
+      }
+    }
+  }
+
+  const controller = new AbortController();
+  const entry = {
+    requestId: requestId || crypto.randomBytes(12).toString('hex'),
+    videoId: videoId || '',
+    ownerHash: hashOwnerToken(ownerToken),
+    cancelTokenHash: cancelToken ? hashOwnerToken(cancelToken) : null,
+    controller,
+    children: new Set(),
+    streams: new Set(),
+    tempDirs: new Set(),
+    cancelled: false,
+    createdAt: Date.now(),
+    addChild(proc) {
+      if (!proc) return;
+      this.children.add(proc);
+      const remove = () => this.children.delete(proc);
+      proc.once('exit', remove);
+      proc.once('close', remove);
+      if (this.cancelled) {
+        terminateProcess(proc);
+      }
+    },
+    addStream(stream) {
+      if (!stream) return;
+      this.streams.add(stream);
+      const remove = () => this.streams.delete(stream);
+      stream.once('close', remove);
+      stream.once('end', remove);
+      stream.once('error', remove);
+      if (this.cancelled) {
+        try { stream.destroy(); } catch { /* ignore */ }
+      }
+    },
+    addTempDir(dir) {
+      if (dir) this.tempDirs.add(dir);
+    },
+  };
+
+  activeRequests.set(entry.requestId, entry);
+  return entry;
+}
+
+/**
+ * Clean up all resources associated with a request entry.
+ */
+async function cleanupRequest(entry) {
+  if (!entry) return;
+  activeRequests.delete(entry.requestId);
+
+  for (const stream of [...entry.streams]) {
+    try {
+      if (!stream.destroyed) stream.destroy();
+    } catch { /* ignore */ }
+  }
+  entry.streams.clear();
+
+  const terminations = [...entry.children].map((proc) => terminateProcess(proc));
+  await Promise.all(terminations);
+  entry.children.clear();
+
+  for (const dir of [...entry.tempDirs]) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      logger.warn(`Failed to cleanup temp dir ${dir}: ${err.message}`);
+    }
+  }
+  entry.tempDirs.clear();
+}
+
+/**
+ * Cancel an active or pending-registration request by requestId.
+ * Verifies ownership via ownerToken or cancelToken.
+ */
+async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
+  pruneTombstones();
+  if (!requestId) {
+    return { found: false, cancelled: false };
+  }
+
+  const entry = activeRequests.get(requestId);
+  if (!entry) {
+    // Store tombstone in case the download request arrives slightly after cancel
+    cancelledTombstones.set(requestId, {
+      ownerHash: hashOwnerToken(ownerToken),
+      createdAt: Date.now(),
+    });
+    return { found: false, cancelled: true, tombstone: true };
+  }
+
+  const callerOwnerHash = hashOwnerToken(ownerToken);
+  const callerCancelHash = cancelToken ? hashOwnerToken(cancelToken) : null;
+  const ownerMatches = entry.ownerHash === callerOwnerHash;
+  const cancelTokenMatches = Boolean(entry.cancelTokenHash && callerCancelHash && entry.cancelTokenHash === callerCancelHash);
+
+  if (!ownerMatches && !cancelTokenMatches) {
+    const err = new Error('Forbidden: cannot cancel another user\'s download.');
+    err.statusCode = 403;
+    err.expose = true;
+    throw err;
+  }
+
+  entry.cancelled = true;
+  if (!entry.controller.signal.aborted) {
+    entry.controller.abort(new Error('Cancelled by client'));
+  }
+
+  await cleanupRequest(entry);
+  return { found: true, cancelled: true };
+}
+
+/**
+ * Terminate all active requests and child processes (for server shutdown).
+ */
+async function terminateAll() {
+  const entries = [...activeRequests.values()];
+  await Promise.all(entries.map((entry) => {
+    entry.cancelled = true;
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(new Error('Server shutting down'));
+    }
+    return cleanupRequest(entry);
+  }));
+}
+
+/**
+ * Remove stale orphaned ytqd-* temp directories older than maxAgeMs.
+ */
+function cleanupOrphanTempDirs(maxAgeMs = ORPHAN_TEMP_MAX_AGE_MS) {
+  const baseDir = getDownloadBaseDir();
+  try {
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    const now = Date.now();
+    let removed = 0;
+    for (const dirent of entries) {
+      if (!dirent.isDirectory() || !dirent.name.startsWith('ytqd-')) continue;
+      const fullPath = path.join(baseDir, dirent.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (now - stat.mtimeMs > maxAgeMs) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          removed += 1;
+        }
+      } catch { /* ignore individual stat/rm errors */ }
+    }
+    if (removed > 0) {
+      logger.info(`Cleaned up ${removed} orphaned temp download director${removed === 1 ? 'y' : 'ies'}.`);
+    }
+  } catch (err) {
+    logger.debug(`Orphan temp dir scan skipped: ${err.message}`);
+  }
+}
+
+module.exports = {
+  acquireSlot,
+  getActiveCount,
+  spawnManaged,
+  terminateProcess,
+  createBoundedStderr,
+  registerRequest,
+  cleanupRequest,
+  cancelRequest,
+  terminateAll,
+  cleanupOrphanTempDirs,
+  getDownloadBaseDir,
+};

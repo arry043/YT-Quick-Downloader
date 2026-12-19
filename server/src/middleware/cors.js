@@ -42,8 +42,8 @@ function createCorsMiddleware() {
         }
       }
     },
-    methods: ['GET', 'HEAD', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key'],
+    methods: ['GET', 'POST', 'HEAD', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Download-Ticket', 'X-Cancel-Token'],
     credentials: false,
     maxAge: 86400,
   });

@@ -103,7 +103,10 @@ describe('HTTP endpoints: CORS, auth, and validation', () => {
   let baseUrl;
 
   after(() => {
-    if (server) server.close();
+    if (server) {
+      server.closeAllConnections?.();
+      server.close();
+    }
   });
 
   it('enforces escaped CORS wildcards, API_KEY auth, and formatId validation', async () => {

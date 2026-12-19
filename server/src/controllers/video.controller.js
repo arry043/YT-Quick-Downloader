@@ -4,8 +4,10 @@
 
 const ytdlpService = require('../services/ytdlp.service');
 const downloadService = require('../services/download.service');
+const ticketService = require('../services/ticket.service');
+const processManager = require('../services/process-manager.service');
 const logger = require('../utils/logger');
-const { sanitizeFormatId } = require('../utils/sanitize');
+const { sanitizeVideoId, sanitizeFormatId, sanitizeRequestId } = require('../utils/sanitize');
 
 /**
  * GET /api/video/formats/:videoId
@@ -28,6 +30,65 @@ async function getFormats(req, res, next) {
     res.json(data);
   } catch (err) {
     next(err);
+  }
+}
+
+/**
+ * POST /api/video/download-ticket
+ * Issues a short-lived, single-purpose download ticket and cancel token.
+ */
+async function issueDownloadTicket(req, res) {
+  const { videoId, formatId, type, quality, requestId } = req.body || {};
+  const safeVideoId = sanitizeVideoId(videoId);
+  if (!safeVideoId) {
+    return res.status(400).json({ error: 'Invalid video ID. Must be an 11-character alphanumeric string.' });
+  }
+
+  const safeType = type === 'audio' ? 'audio' : 'video';
+  const safeFormatId = formatId ? sanitizeFormatId(String(formatId)) : '';
+  if (formatId && !safeFormatId) {
+    return res.status(400).json({ error: 'Invalid formatId parameter.' });
+  }
+
+  const safeRequestId = requestId ? sanitizeRequestId(String(requestId)) : null;
+  if (requestId && !safeRequestId) {
+    return res.status(400).json({ error: 'Invalid requestId parameter.' });
+  }
+
+  const safeQuality = typeof quality === 'string' ? quality.slice(0, 40) : '';
+  const issued = ticketService.issueTicket({
+    videoId: safeVideoId,
+    formatId: safeFormatId,
+    type: safeType,
+    quality: safeQuality,
+    requestId: safeRequestId || undefined,
+    ownerKey: req.authOwner || 'public',
+  });
+
+  return res.json(issued);
+}
+
+/**
+ * POST /api/video/download/:requestId/cancel
+ * Cancels an active or pending download request by opaque requestId.
+ */
+async function cancelDownload(req, res, next) {
+  try {
+    const requestId = sanitizeRequestId(req.params.requestId);
+    if (!requestId) {
+      return res.status(400).json({ error: 'Invalid requestId parameter.' });
+    }
+
+    const cancelToken = req.cancelToken || req.body?.cancelToken || null;
+    const result = await processManager.cancelRequest(requestId, {
+      ownerToken: req.authOwner || 'public',
+      cancelToken,
+    });
+
+    logger.info(`Cancel request processed: requestId=${requestId}, found=${result.found}`);
+    return res.json({ ok: true, requestId, ...result });
+  } catch (err) {
+    return next(err);
   }
 }
 
@@ -59,20 +120,37 @@ async function downloadVideo(req, res, next) {
       return res.status(400).json({ error: 'Invalid formatId parameter.' });
     }
 
-    logger.info(`Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}`);
+    const rawReqId = req.downloadTicket?.requestId || req.get('x-request-id') || req.query.requestId;
+    const requestId = rawReqId ? sanitizeRequestId(String(rawReqId)) : null;
 
-    // Fast path: Use title directly from client query parameters to avoid ytdlp getFormats latency
+    logger.info(`Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}, requestId=${requestId || 'auto'}`);
+
     const videoInfo = { title: title || 'video' };
 
     await downloadService.streamDownload(
       videoId,
       { formatId: safeFormatId, type: safeType, quality: safeQuality },
       res,
-      videoInfo
+      videoInfo,
+      {
+        requestId,
+        ownerToken: req.authOwner || 'public',
+        cancelToken: req.downloadTicket?.cancelToken || null,
+        req,
+      }
     );
   } catch (err) {
+    if (err.isCancelled) {
+      if (!res.headersSent) {
+        return res.status(499).json({ error: 'Download cancelled.' });
+      }
+      if (!res.destroyed) res.destroy();
+      return;
+    }
     if (!res.headersSent) {
       next(err);
+    } else if (!res.destroyed) {
+      res.destroy();
     }
   }
 }
@@ -98,7 +176,6 @@ async function getInfo(req, res, next) {
 async function getThumbnail(req, res, next) {
   try {
     const { videoId } = req;
-    // Use standard YouTube thumbnail URL pattern
     const thumbnailUrl = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
     res.json({ thumbnail: thumbnailUrl, videoId });
   } catch (err) {
@@ -126,4 +203,13 @@ async function getFilesize(req, res, next) {
   }
 }
 
-module.exports = { getFormats, downloadVideoHead, downloadVideo, getInfo, getThumbnail, getFilesize };
+module.exports = {
+  getFormats,
+  issueDownloadTicket,
+  cancelDownload,
+  downloadVideoHead,
+  downloadVideo,
+  getInfo,
+  getThumbnail,
+  getFilesize,
+};

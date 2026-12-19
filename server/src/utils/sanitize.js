@@ -43,4 +43,47 @@ function sanitizeFormatId(formatId) {
   return null;
 }
 
-module.exports = { sanitizeVideoId, sanitizeFilename, sanitizeFormatId };
+/**
+ * Sanitize an opaque requestId / clientId string.
+ * @param {string} requestId
+ * @returns {string|null}
+ */
+function sanitizeRequestId(requestId) {
+  if (!requestId || typeof requestId !== 'string') return null;
+  const trimmed = requestId.trim();
+  if (/^[a-zA-Z0-9_-]{8,80}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Parse a human-readable byte limit like "2G", "500M", "1024K" into bytes.
+ * @param {string|number} value
+ * @param {number} fallbackBytes
+ * @returns {number}
+ */
+function parseByteLimit(value, fallbackBytes = 2 * 1024 * 1024 * 1024) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value !== 'string') return fallbackBytes;
+  const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?$/i);
+  if (!match) return fallbackBytes;
+  const num = parseFloat(match[1]);
+  const unit = (match[2] || '').toUpperCase();
+  const multipliers = {
+    '': 1,
+    K: 1024,
+    M: 1024 ** 2,
+    G: 1024 ** 3,
+    T: 1024 ** 4,
+  };
+  return Math.floor(num * (multipliers[unit] || 1));
+}
+
+module.exports = {
+  sanitizeVideoId,
+  sanitizeFilename,
+  sanitizeFormatId,
+  sanitizeRequestId,
+  parseByteLimit,
+};
