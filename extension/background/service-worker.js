@@ -386,6 +386,34 @@ async function handleGetActiveDownloads() {
     }
 
     const progress = buildDownloadProgress(id, info, item);
+
+    // Poll simultaneous backend conversion progress when requestId is active
+    const meta = activeMetaByDownloadId.get(id);
+    if (meta?.requestId && meta?.cancelToken && !meta.conversionDone) {
+      const serverProg = await apiRequest(`/video/download/${encodeURIComponent(meta.requestId)}/progress`, {
+        headers: { 'X-Cancel-Token': meta.cancelToken },
+      }).catch(() => null);
+      if (serverProg) {
+        progress.stage = serverProg.stage || '';
+        progress.deliveryMode = serverProg.deliveryMode || '';
+        progress.encoder = serverProg.encoder || '';
+        progress.hardwareAccelerated = Boolean(serverProg.hardwareAccelerated);
+        progress.sourceBytesReceived = serverProg.sourceBytesReceived ?? 0;
+        progress.sourceTotalBytes = serverProg.sourceTotalBytes ?? 0;
+        progress.sourceSpeedBps = serverProg.sourceSpeedBps ?? 0;
+        progress.sourceProgressPct = serverProg.sourceProgressPct ?? null;
+        progress.encodingProgress = serverProg.progressPct ?? null;
+        progress.encodingSpeed = serverProg.speedMultiplier ?? null;
+        progress.encodingFps = serverProg.fps ?? null;
+        progress.processedDuration = serverProg.processedTimeSec ?? null;
+        progress.totalDuration = serverProg.totalDurationSec ?? null;
+        progress.conversionEtaSeconds = serverProg.etaSeconds ?? null;
+        if (serverProg.stage === 'completed' || serverProg.stage === 'downloading') {
+          meta.conversionDone = true;
+        }
+      }
+    }
+
     liveDownloads.push(progress);
 
     // Throttled storage checkpoint (every 5s) to avoid excessive chrome.storage writes
@@ -449,7 +477,13 @@ async function handleGetActiveDownloads() {
       speedBps: 0,
       etaSeconds: serverProg?.etaSeconds ?? null,
       stage: serverProg?.stage || 'preparing',
+      deliveryMode: serverProg?.deliveryMode || '',
       encoder: serverProg?.encoder || '',
+      hardwareAccelerated: Boolean(serverProg?.hardwareAccelerated),
+      sourceBytesReceived: serverProg?.sourceBytesReceived ?? 0,
+      sourceTotalBytes: serverProg?.sourceTotalBytes ?? 0,
+      sourceSpeedBps: serverProg?.sourceSpeedBps ?? 0,
+      sourceProgressPct: serverProg?.sourceProgressPct ?? null,
       speedMultiplier: serverProg?.speedMultiplier ?? null,
       state: 'in_progress',
       status: STATUS.PREPARING,

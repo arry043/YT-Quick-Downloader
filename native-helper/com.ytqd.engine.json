@@ -1,0 +1,9 @@
+{
+  "name": "com.ytqd.engine",
+  "description": "YT Quick Download Engine — Optional Local Hardware Acceleration Host",
+  "path": "/usr/local/bin/ytqd-engine",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+  ]
+}

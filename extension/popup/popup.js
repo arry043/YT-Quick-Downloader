@@ -278,6 +278,11 @@ document.addEventListener("DOMContentLoaded", async () => {
             progress: live.progress,
             speed: live.speedBps ?? item.speed,
             eta: live.etaSeconds ?? item.eta,
+            stage: live.stage || item.stage || "",
+            encoder: live.encoder || item.encoder || "",
+            encodingProgress: live.encodingProgress ?? live.progress ?? null,
+            encodingSpeed: live.encodingSpeed ?? live.speedMultiplier ?? null,
+            conversionEtaSeconds: live.conversionEtaSeconds ?? null,
             paused: Boolean(live.paused),
             canResume: Boolean(live.canResume),
         };
@@ -345,7 +350,34 @@ document.addEventListener("DOMContentLoaded", async () => {
             statusClass = "paused";
             barWidth = progress !== null ? progress : 0;
         } else if (isDownloading) {
-            if (hasKnownSize && progress !== null) {
+            if (item.stage === "downloading_source") {
+                const srcPct = item.sourceProgressPct !== null && item.sourceProgressPct !== undefined
+                    ? Math.round(item.sourceProgressPct)
+                    : null;
+                const parts = [
+                    item.quality || "—",
+                    "Source Download",
+                    item.sourceTotalBytes > 0
+                        ? `${formatFileSize(item.sourceBytesReceived || 0)} / ${formatFileSize(item.sourceTotalBytes)}`
+                        : `${formatFileSize(item.sourceBytesReceived || 0)} fetched`,
+                    item.sourceSpeedBps > 0 ? formatSpeed(item.sourceSpeedBps) : null,
+                ].filter(Boolean);
+                metaText = parts.join(" • ");
+                statusLabel = srcPct !== null ? `Src ${srcPct}%` : "Fetching";
+                barWidth = srcPct !== null ? Math.min(100, Math.max(0, srcPct)) : 100;
+                isIndeterminate = srcPct === null;
+            } else if (item.stage === "converting" && item.encodingProgress !== null && item.encodingProgress !== undefined) {
+                const parts = [
+                    item.quality || "—",
+                    item.encoder && item.encoder !== "copy" ? item.encoder : "Converting",
+                    `${formatFileSize(bytesReceived)} received`,
+                    item.encodingSpeed ? `${Number(item.encodingSpeed).toFixed(2)}x` : null,
+                    item.speed > 0 ? formatSpeed(item.speed) : null,
+                ].filter(Boolean);
+                metaText = parts.join(" • ");
+                statusLabel = `Conv ${Math.round(item.encodingProgress)}%`;
+                barWidth = Math.min(100, Math.max(0, Number(item.encodingProgress)));
+            } else if (hasKnownSize && progress !== null) {
                 const parts = [
                     item.quality || "—",
                     `${formatFileSize(bytesReceived)} / ${formatFileSize(totalBytes)}`,
