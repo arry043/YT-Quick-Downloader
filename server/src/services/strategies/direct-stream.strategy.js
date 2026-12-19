@@ -2,11 +2,14 @@
  * YT Quick Download — Strategy A: Direct Media Streaming
  *
  * Streams combined audio+video formats directly from upstream to the HTTP
- * response without FFmpeg transcoding, full-file memory buffering, or temp files.
+ * response without FFmpeg transcoding or temp files. Uses adaptive parallel
+ * segment acquisition for eligible Range-capable sources when enabled, and
+ * falls back seamlessly to single-stream proxying when Range is unsupported.
  */
 
 const { Readable } = require('stream');
 const streamService = require('../stream.service');
+const parallelDownload = require('../parallel-download.service');
 const logger = require('../../utils/logger');
 
 async function executeDirectStream({
@@ -17,14 +20,64 @@ async function executeDirectStream({
   entry,
   maxBytes,
   onFirstByte,
+  performanceMode = 'auto',
+  metrics = null,
 }) {
   const rangeHeader = req?.get ? req.get('range') : null;
 
+  // Try adaptive parallel acquisition when no client Range header is present
+  if (!rangeHeader) {
+    const parallel = await parallelDownload.createParallelMediaStream({
+      url: plan.videoFormat.url,
+      headers: plan.httpHeaders,
+      signal: entry.controller.signal,
+      performanceMode,
+      isAudio: false,
+      maxBytes,
+      metrics,
+    });
+
+    if (parallel) {
+      const readable = parallel.stream;
+      entry.addStream(readable);
+
+      let firstByteRecorded = false;
+      readable.once('data', () => {
+        if (!firstByteRecorded) {
+          firstByteRecorded = true;
+          if (metrics) metrics.markFirstOutputByte();
+          if (onFirstByte) onFirstByte();
+        }
+      });
+
+      streamService.commitStreamHeaders(res, {
+        statusCode: 200,
+        contentType: plan.contentType,
+        filename,
+        contentLength: parallel.totalLength,
+        acceptRanges: true,
+      });
+
+      logger.info(`[direct-stream:parallel] Streaming ${filename} (exactSize=${parallel.totalLength}, mode=${performanceMode})`);
+
+      const bytesDelivered = await streamService.pipeReadableToResponse(readable, res, {
+        maxBytes,
+        signal: entry.controller.signal,
+        metrics,
+      });
+
+      return { strategy: 'direct-stream-parallel', bytesDelivered };
+    }
+  }
+
+  // Standard single-stream path (used for 'standard' mode, Range requests, or non-Range upstreams)
   const upstreamRes = await streamService.fetchUpstreamSafe(plan.videoFormat.url, {
     headers: plan.httpHeaders,
     range: rangeHeader || null,
     signal: entry.controller.signal,
   });
+
+  if (metrics) metrics.markUpstreamResponse();
 
   if (!upstreamRes.ok && upstreamRes.status !== 206) {
     if (upstreamRes.body) upstreamRes.body.cancel().catch(() => {});
@@ -52,16 +105,24 @@ async function executeDirectStream({
   const acceptRanges = upstreamRes.headers.get('accept-ranges') === 'bytes';
   const contentRange = upstreamRes.status === 206 ? upstreamRes.headers.get('content-range') : null;
 
-  const readable = Readable.fromWeb(upstreamRes.body);
+  const readable = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
   entry.addStream(readable);
 
   let firstByteRecorded = false;
   readable.once('data', () => {
     if (!firstByteRecorded) {
       firstByteRecorded = true;
+      if (metrics) {
+        metrics.markFirstUpstreamByte();
+        metrics.markFirstOutputByte();
+      }
       if (onFirstByte) onFirstByte();
     }
   });
+
+  if (metrics) {
+    readable.on('data', (chunk) => metrics.addVideoBytes(chunk.length));
+  }
 
   streamService.commitStreamHeaders(res, {
     statusCode: upstreamRes.status === 206 ? 206 : 200,
@@ -77,6 +138,7 @@ async function executeDirectStream({
   const bytesDelivered = await streamService.pipeReadableToResponse(readable, res, {
     maxBytes,
     signal: entry.controller.signal,
+    metrics,
   });
 
   return { strategy: 'direct-stream', bytesDelivered };

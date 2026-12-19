@@ -111,10 +111,11 @@ async function downloadVideoHead(req, res) {
 async function downloadVideo(req, res, next) {
   try {
     const { videoId } = req;
-    const { formatId, type, quality, title } = req.query;
+    const { formatId, type, quality, title, mode } = req.query;
     const safeType = type === 'audio' ? 'audio' : 'video';
     const safeFormatId = formatId ? sanitizeFormatId(String(formatId)) : null;
     const safeQuality = typeof quality === 'string' ? quality.slice(0, 40) : '';
+    const safeMode = typeof mode === 'string' ? mode.slice(0, 20) : '';
 
     if (formatId && !safeFormatId) {
       return res.status(400).json({ error: 'Invalid formatId parameter.' });
@@ -123,13 +124,13 @@ async function downloadVideo(req, res, next) {
     const rawReqId = req.downloadTicket?.requestId || req.get('x-request-id') || req.query.requestId;
     const requestId = rawReqId ? sanitizeRequestId(String(rawReqId)) : null;
 
-    logger.info(`Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}, requestId=${requestId || 'auto'}`);
+    logger.info(`Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}, mode=${safeMode || 'auto'}, requestId=${requestId || 'auto'}`);
 
     const videoInfo = { title: title || 'video' };
 
     await downloadService.streamDownload(
       videoId,
-      { formatId: safeFormatId, type: safeType, quality: safeQuality },
+      { formatId: safeFormatId, type: safeType, quality: safeQuality, performanceMode: safeMode },
       res,
       videoInfo,
       {

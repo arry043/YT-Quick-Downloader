@@ -156,12 +156,13 @@ async function validateUpstreamUrl(rawUrl) {
  * - AbortSignal cancellation
  * - Clean stream destruction on mid-stream error (never appending JSON/HTML)
  */
-function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, onBytes } = {}) {
+function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, onBytes, metrics = null } = {}) {
   return new Promise((resolve, reject) => {
     let totalBytes = 0;
     let settled = false;
 
     const limiter = new Transform({
+      highWaterMark: 256 * 1024,
       transform(chunk, _encoding, callback) {
         totalBytes += chunk.length;
         if (totalBytes > maxBytes) {
@@ -169,6 +170,7 @@ function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, on
           return;
         }
         if (onBytes) onBytes(totalBytes);
+        if (metrics) metrics.addResponseBytes(chunk.length);
         callback(null, chunk);
       },
     });

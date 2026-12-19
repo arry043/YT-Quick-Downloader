@@ -11,10 +11,20 @@ const { sanitizeFilename, parseByteLimit } = require('../utils/sanitize');
 const { DOWNLOAD_TIMEOUT_MS, MAX_DOWNLOAD_FILESIZE } = require('../utils/constants');
 const processManager = require('./process-manager.service');
 const formatResolver = require('./format-resolver.service');
+const { DownloadMetrics } = require('./download-metrics.service');
 const { executeDirectStream } = require('./strategies/direct-stream.strategy');
 const { executeMuxStream } = require('./strategies/mux-stream.strategy');
 const { executeAudioStream } = require('./strategies/audio-stream.strategy');
 const { executeTemporaryFile } = require('./strategies/temporary-file.strategy');
+
+const VALID_MODES = new Set(['auto', 'standard', 'performance']);
+
+function resolvePerformanceMode(requestedMode) {
+  const normalized = typeof requestedMode === 'string' ? requestedMode.trim().toLowerCase() : '';
+  if (VALID_MODES.has(normalized)) return normalized;
+  const envMode = (process.env.DOWNLOAD_PERFORMANCE_MODE || 'auto').trim().toLowerCase();
+  return VALID_MODES.has(envMode) ? envMode : 'auto';
+}
 
 function getDownloadTimeoutMs() {
   const parsed = parseInt(process.env.DOWNLOAD_TIMEOUT_MS, 10);
@@ -81,11 +91,19 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
     }
   };
 
+  const performanceMode = resolvePerformanceMode(options.performanceMode);
+  const metrics = new DownloadMetrics({
+    requestId: entry.requestId,
+    quality: options.quality || options.type || '',
+  });
+
   try {
     const plan = await formatResolver.resolveDownloadPlan(videoId, options, {
       signal: entry.controller.signal,
       rawInfo,
     });
+    metrics.strategy = plan.strategy;
+    metrics.markFormatResolved();
 
     const safeTitle = sanitizeFilename(videoInfo.title || plan.title || 'video');
     const qualitySuffix = options.quality || options.type || 'download';
@@ -103,6 +121,8 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
       maxBytes,
       timeoutMs,
       onFirstByte,
+      performanceMode,
+      metrics,
     };
 
     try {
@@ -143,6 +163,7 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
   } finally {
     clearTimeout(timeoutTimer);
     res.removeListener('close', onResClose);
+    metrics.finish({ cancelled: entry.cancelled });
     await processManager.cleanupRequest(entry);
     releaseSlot();
   }

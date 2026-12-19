@@ -40,7 +40,7 @@ async function executeAudioStream({
     throw err;
   }
 
-  const audioReadable = Readable.fromWeb(upstreamRes.body);
+  const audioReadable = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
   entry.addStream(audioReadable);
 
   const ffmpegArgs = [
@@ -50,6 +50,7 @@ async function executeAudioStream({
     '-vn',
     '-c:a', 'libmp3lame',
     '-b:a', plan.bitrate || '192k',
+    '-flush_packets', '1',
     '-f', 'mp3',
     'pipe:1',
   ];
@@ -70,7 +71,7 @@ async function executeAudioStream({
   });
   audioReadable.pipe(ffmpegProc.stdin);
 
-  const outputBridge = new PassThrough();
+  const outputBridge = new PassThrough({ highWaterMark: 256 * 1024 });
   entry.addStream(outputBridge);
 
   await new Promise((resolve, reject) => {

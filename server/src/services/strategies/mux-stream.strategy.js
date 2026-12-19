@@ -1,18 +1,49 @@
 /**
  * YT Quick Download — Strategy B: Real-Time Video & Audio Muxing
  *
- * Concurrently fetches video and audio streams, feeds them into FFmpeg via
- * independent pipes (pipe:3 and pipe:4), and streams fragmented MP4 output
- * progressively to the HTTP response as soon as the first valid bytes arrive.
+ * Concurrently fetches video (using adaptive parallel segments when eligible)
+ * and audio streams, feeds them into FFmpeg via pipe:3 and pipe:4 with tuned
+ * thread queues and zero artificial pacing, and streams fragmented MP4 output.
  */
 
 const { Readable, PassThrough } = require('stream');
 const streamService = require('../stream.service');
+const parallelDownload = require('../parallel-download.service');
 const processManager = require('../process-manager.service');
 const logger = require('../../utils/logger');
 
 function getFfmpegPath() {
   return process.env.FFMPEG_PATH || 'ffmpeg';
+}
+
+async function openUpstreamStream({ url, headers, signal, performanceMode, isAudio, maxBytes, metrics }) {
+  const parallel = await parallelDownload.createParallelMediaStream({
+    url,
+    headers,
+    signal,
+    performanceMode,
+    isAudio,
+    maxBytes,
+    metrics,
+  });
+  if (parallel) {
+    return parallel.stream;
+  }
+
+  const res = await streamService.fetchUpstreamSafe(url, { headers, signal });
+  if (!res.ok && res.status !== 206) {
+    if (res.body) res.body.cancel().catch(() => {});
+    const err = new Error(`Upstream returned HTTP ${res.status}`);
+    err.canFallback = true;
+    throw err;
+  }
+  if (!res.body) {
+    const err = new Error('Missing upstream body stream');
+    err.canFallback = true;
+    throw err;
+  }
+  const readable = Readable.fromWeb(res.body, { highWaterMark: 256 * 1024 });
+  return readable;
 }
 
 async function executeMuxStream({
@@ -22,39 +53,31 @@ async function executeMuxStream({
   entry,
   maxBytes,
   onFirstByte,
+  performanceMode = 'auto',
+  metrics = null,
 }) {
-  const [videoRes, audioRes] = await Promise.all([
-    streamService.fetchUpstreamSafe(plan.videoFormat.url, {
+  const [videoReadable, audioReadable] = await Promise.all([
+    openUpstreamStream({
+      url: plan.videoFormat.url,
       headers: plan.videoHeaders,
       signal: entry.controller.signal,
+      performanceMode,
+      isAudio: false,
+      maxBytes,
+      metrics,
     }),
-    streamService.fetchUpstreamSafe(plan.audioFormat.url, {
+    openUpstreamStream({
+      url: plan.audioFormat.url,
       headers: plan.audioHeaders,
       signal: entry.controller.signal,
+      performanceMode,
+      isAudio: true,
+      maxBytes,
+      metrics,
     }),
   ]);
 
-  const cancelUnused = () => {
-    if (videoRes?.body) videoRes.body.cancel().catch(() => {});
-    if (audioRes?.body) audioRes.body.cancel().catch(() => {});
-  };
-
-  if ((!videoRes.ok && videoRes.status !== 206) || (!audioRes.ok && audioRes.status !== 206)) {
-    cancelUnused();
-    const err = new Error(`Upstream returned HTTP video=${videoRes.status}, audio=${audioRes.status}`);
-    err.canFallback = true;
-    throw err;
-  }
-
-  if (!videoRes.body || !audioRes.body) {
-    cancelUnused();
-    const err = new Error('Missing upstream body stream for muxing');
-    err.canFallback = true;
-    throw err;
-  }
-
-  const videoReadable = Readable.fromWeb(videoRes.body);
-  const audioReadable = Readable.fromWeb(audioRes.body);
+  if (metrics) metrics.markUpstreamResponse();
   entry.addStream(videoReadable);
   entry.addStream(audioReadable);
 
@@ -71,6 +94,7 @@ async function executeMuxStream({
     ...vCodecArgs,
     ...aCodecArgs,
     '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+    '-flush_packets', '1',
     '-f', 'mp4',
     'pipe:1',
   ];
@@ -102,8 +126,12 @@ async function executeMuxStream({
 
   videoReadable.pipe(videoPipeIn);
   audioReadable.pipe(audioPipeIn);
+  if (metrics) {
+    videoReadable.on('data', (chunk) => metrics.addVideoBytes(chunk.length));
+    audioReadable.on('data', (chunk) => metrics.addAudioBytes(chunk.length));
+  }
 
-  const outputBridge = new PassThrough();
+  const outputBridge = new PassThrough({ highWaterMark: 256 * 1024 });
   entry.addStream(outputBridge);
 
   await new Promise((resolve, reject) => {
@@ -130,6 +158,10 @@ async function executeMuxStream({
       if (settled) return;
       settled = true;
       cleanup();
+      if (metrics) {
+        metrics.markFirstOutputByte();
+        metrics.addFfmpegOutputBytes(chunk.length);
+      }
       if (onFirstByte) onFirstByte();
       outputBridge.write(chunk);
       ffmpegProc.stdout.pipe(outputBridge);
@@ -160,6 +192,10 @@ async function executeMuxStream({
     ffmpegProc.once('close', onCloseBeforeData);
   });
 
+  if (metrics) {
+    ffmpegProc.stdout.on('data', (chunk) => metrics.addFfmpegOutputBytes(chunk.length));
+  }
+
   let ffmpegExitError = null;
   ffmpegProc.once('close', (code) => {
     if (code !== 0 && !entry.cancelled && !res.writableEnded) {
@@ -172,14 +208,15 @@ async function executeMuxStream({
     statusCode: 200,
     contentType: 'video/mp4',
     filename,
-    contentLength: null, // Fragmented MP4 output size is unknown ahead of time
+    contentLength: null,
   });
 
-  logger.info(`[mux-stream] Streaming fragmented MP4 (copyVideo=${plan.copyVideo}, copyAudio=${plan.copyAudio}) for ${filename}`);
+  logger.info(`[mux-stream] Streaming fragmented MP4 (copyVideo=${plan.copyVideo}, copyAudio=${plan.copyAudio}, mode=${performanceMode}) for ${filename}`);
 
   const bytesDelivered = await streamService.pipeReadableToResponse(outputBridge, res, {
     maxBytes,
     signal: entry.controller.signal,
+    metrics,
   });
 
   if (ffmpegExitError) throw ffmpegExitError;
