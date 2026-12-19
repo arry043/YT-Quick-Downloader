@@ -10,6 +10,7 @@ const ytdlpService = require('./ytdlp.service');
 const { AUDIO_BITRATE_MAP } = require('../utils/constants');
 const { validateUpstreamUrl } = require('./stream.service');
 const codecSelection = require('./media/codec-selection.service');
+const processingDecision = require('./media/processing-decision.service');
 
 function isHttpProtocol(protocol) {
   if (!protocol) return false;
@@ -216,6 +217,32 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
       await validateUpstreamUrl(audioFmt.url);
     }
 
+    const sourceSizeBytes = (videoFmt.filesize || videoFmt.filesize_approx || 0)
+      + (audioFmt?.filesize || audioFmt?.filesize_approx || 0);
+    const routeDecision = processingDecision.selectTranscodeExecutionRoute({
+      processingPlan,
+      durationSec,
+      sourceSizeBytes,
+      deliveryPreference: deliveryMode,
+    });
+
+    if (routeDecision.route === 'buffered-transcode') {
+      const ext = processingPlan.outputContainer || 'mp4';
+      return {
+        strategy: 'buffered-transcode',
+        title,
+        durationSec,
+        ext,
+        contentType: ext === 'webm' ? 'video/webm' : 'video/mp4',
+        videoFormat: videoFmt,
+        audioFormat: hasAudio ? null : audioFmt,
+        videoHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
+        audioHeaders: audioFmt?.http_headers || rawInfo.http_headers || {},
+        processingPlan,
+        estimatedCompletionSec: routeDecision.estimatedSec,
+      };
+    }
+
     if (processingPlan.deliveryMode === 'finalized') {
       const ext = processingPlan.outputContainer || 'mp4';
       return {
@@ -232,7 +259,7 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
       };
     }
 
-    if (!hasAudio && audioFmt) {
+    if (hasAudio || audioFmt) {
       const ext = processingPlan.outputContainer || 'mp4';
       return {
         strategy: 'mux-stream',
@@ -241,11 +268,11 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
         ext,
         contentType: ext === 'webm' ? 'video/webm' : 'video/mp4',
         videoFormat: videoFmt,
-        audioFormat: audioFmt,
+        audioFormat: hasAudio ? null : audioFmt,
         copyVideo: processingPlan.videoAction === 'copy',
         copyAudio: processingPlan.audioAction === 'copy',
         videoHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
-        audioHeaders: audioFmt.http_headers || rawInfo.http_headers || {},
+        audioHeaders: audioFmt?.http_headers || rawInfo.http_headers || {},
         processingPlan,
       };
     }

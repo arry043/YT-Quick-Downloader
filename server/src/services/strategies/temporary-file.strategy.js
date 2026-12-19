@@ -12,6 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const streamService = require('../stream.service');
 const processManager = require('../process-manager.service');
+const { getYtdlpAuthArgs } = require('../ytdlp.service');
 const logger = require('../../utils/logger');
 const {
   QUALITY_MAP,
@@ -90,6 +91,7 @@ async function executeTemporaryFile({
     contentType = 'video/mp4';
   }
 
+  args.unshift(...getYtdlpAuthArgs());
   args.push(url);
 
   const ytdlpPath = getYtdlpPath();

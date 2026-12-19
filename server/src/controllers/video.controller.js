@@ -7,6 +7,7 @@ const downloadService = require('../services/download.service');
 const ticketService = require('../services/ticket.service');
 const processManager = require('../services/process-manager.service');
 const hardwareAccel = require('../services/media/hardware-acceleration.service');
+const processingDecision = require('../services/media/processing-decision.service');
 const {
   validateMode,
   validateConversionQuality,
@@ -274,9 +275,96 @@ async function getFilesize(req, res, next) {
   }
 }
 
+/**
+ * POST /api/video/estimate
+ * Returns ETA, recommended execution route, and system resource snapshot.
+ */
+async function estimateDownload(req, res, next) {
+  try {
+    const body = req.body || {};
+    const compatibilityMode = validateMode(body.compatibilityMode || 'auto');
+    const deliveryPreference = validateDeliveryPreference(body.deliveryPreference || 'auto');
+    const hardwarePreference = validateHardwarePreference(body.hardwarePreference || 'auto');
+    const durationSec = Math.max(0, Number(body.durationSec) || 0);
+    const sourceSizeBytes = Math.max(0, Number(body.sourceSizeBytes) || 0);
+    const height = Math.max(0, Number(body.height) || 1080);
+    const fps = Math.max(1, Number(body.fps) || 30);
+    const sourceVideoCodec = String(body.sourceVideoCodec || 'vp9').toLowerCase();
+    const networkSpeedBps = Math.max(0, Number(body.networkSpeedBps) || 25 * 1024 * 1024);
+
+    const caps = await hardwareAccel.detectCapabilities();
+    const needsTranscode =
+      compatibilityMode === 'apple' ||
+      compatibilityMode === 'universal' ||
+      compatibilityMode === 'editing' ||
+      (compatibilityMode === 'auto' && ['vp9', 'av1', 'av01'].includes(sourceVideoCodec));
+
+    const targetCodec =
+      compatibilityMode === 'universal'
+        ? 'h264'
+        : compatibilityMode === 'editing'
+          ? 'prores'
+          : 'hevc';
+
+    const encoder =
+      hardwarePreference !== 'software' && caps.platform === 'darwin'
+        ? targetCodec === 'h264'
+          ? 'h264_videotoolbox'
+          : targetCodec === 'prores'
+            ? 'prores_videotoolbox'
+            : 'hevc_videotoolbox'
+        : targetCodec === 'h264'
+          ? 'libx264'
+          : 'libx265';
+
+    const hardwareAccelerated = encoder.includes('videotoolbox') || encoder.includes('nvenc') || encoder.includes('qsv') || encoder.includes('vaapi');
+
+    const processingPlan = {
+      videoAction: needsTranscode ? 'transcode' : 'copy',
+      compatibilityMode,
+      outputVideoCodec: needsTranscode ? targetCodec : sourceVideoCodec,
+      encoder,
+      hardwareAccelerated,
+      height,
+      fps,
+    };
+
+    const routeDecision = processingDecision.selectTranscodeExecutionRoute({
+      processingPlan,
+      durationSec,
+      sourceSizeBytes,
+      deliveryPreference,
+      networkSpeedBps,
+    });
+
+    const estimates = processingDecision.estimateCompletionTimes({
+      sourceSizeBytes,
+      durationSec,
+      networkBps: networkSpeedBps,
+      encodingSpeedMultiplier: hardwareAccelerated ? 2.35 : 0.65,
+    });
+
+    res.json({
+      compatibilityMode,
+      route: routeDecision.route,
+      reason: routeDecision.reason,
+      estimates,
+      hardware: {
+        platform: caps.platform,
+        encoder,
+        hardwareAccelerated,
+      },
+      resources: processingDecision.getSystemResourceSnapshot(),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getFormats,
   getCapabilities,
+  estimateDownload,
   getDownloadProgress,
   issueDownloadTicket,
   cancelDownload,

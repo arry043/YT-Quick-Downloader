@@ -45,17 +45,22 @@ function isAudioCodecCompatibleWithMp4(normAudioCodec) {
   return normAudioCodec === 'aac' || normAudioCodec === 'mp3' || normAudioCodec === 'ac3';
 }
 
-function selectTargetVideoCodec(mode, sourceVideoCodec, hwCaps) {
+function selectTargetVideoCodec(mode, sourceVideoCodec, hwCaps, { height = 0, isHdr = false } = {}) {
   if (mode === 'original') return sourceVideoCodec;
   if (mode === 'universal' || mode === 'editing') return 'h264';
   if (mode === 'apple') return 'hevc';
-  // smart auto: prefer HEVC for >1080p if hardware HEVC is available, else H.264
+  // Smart Auto: prefer HEVC for >1080p or HDR when hardware HEVC is available, else H.264
+  if ((height > 1080 || isHdr) && hwCaps?.hevc?.available) return 'hevc';
+  if (hwCaps?.h264?.available) return 'h264';
   if (hwCaps?.hevc?.available) return 'hevc';
   return 'h264';
 }
 
 function validateMode(mode, fallback = 'auto') {
   const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (m === 'smart') return 'auto';
+  if (m === 'fastest') return 'original';
+  if (m === 'compatible') return process.platform === 'darwin' ? 'apple' : 'universal';
   return COMPATIBILITY_MODES.has(m) ? m : fallback;
 }
 

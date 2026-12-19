@@ -11,6 +11,7 @@
  */
 
 const { spawn } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const logger = require('../utils/logger');
 const { ERROR_PATTERNS, FORMAT_CACHE_TTL } = require('../utils/constants');
@@ -20,11 +21,41 @@ const { normalizeVideoCodec, normalizeAudioCodec } = require('./media/codec-comp
 // In-memory cache for format data
 const formatCache = new Map();
 
+const ALLOWED_COOKIE_BROWSERS = new Set([
+  'chrome',
+  'chromium',
+  'brave',
+  'edge',
+  'firefox',
+  'opera',
+  'safari',
+  'vivaldi',
+  'whale',
+]);
+
 /**
  * Get the yt-dlp binary path.
  */
 function getYtdlpPath() {
   return process.env.YTDLP_PATH || 'yt-dlp';
+}
+
+/**
+ * Build optional user-configured yt-dlp cookie arguments.
+ */
+function getYtdlpAuthArgs() {
+  const args = [];
+  const cookiesFile = (process.env.YTDLP_COOKIES_FILE || '').trim();
+  if (cookiesFile && fs.existsSync(cookiesFile)) {
+    args.push('--cookies', cookiesFile);
+    return args;
+  }
+
+  const browser = (process.env.YTDLP_COOKIES_FROM_BROWSER || '').trim().toLowerCase();
+  if (browser && ALLOWED_COOKIE_BROWSERS.has(browser)) {
+    args.push('--cookies-from-browser', browser);
+  }
+  return args;
 }
 
 /**
@@ -43,9 +74,10 @@ function runYtdlp(args, { signal } = {}) {
     }
 
     const ytdlpPath = getYtdlpPath();
-    logger.debug(`Running: ${ytdlpPath} ${args.join(' ')}`);
+    const finalArgs = [...getYtdlpAuthArgs(), ...args];
+    logger.debug(`Running: ${ytdlpPath} ${finalArgs.join(' ')}`);
 
-    const proc = processManager.spawnManaged(ytdlpPath, args, {
+    const proc = processManager.spawnManaged(ytdlpPath, finalArgs, {
       timeout: 60000,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
     });
@@ -113,6 +145,10 @@ function detectKnownError(errorText) {
   for (const [key, pattern] of Object.entries(ERROR_PATTERNS)) {
     if (pattern.test(errorText)) {
       const messages = {
+        BOT_CHECK:       {
+          message: 'YouTube requested sign-in verification ("not a bot"). Set YTDLP_COOKIES_FROM_BROWSER=chrome (or YTDLP_COOKIES_FILE=/path/to/cookies.txt) in server/.env and restart the server.',
+          statusCode: 403,
+        },
         AGE_RESTRICTED:  { message: 'This video is age-restricted. Authentication required.', statusCode: 403 },
         LIVE_STREAM:     { message: 'Live streams cannot be downloaded.', statusCode: 400 },
         UNAVAILABLE:     { message: 'This video is unavailable.', statusCode: 404 },
@@ -474,4 +510,4 @@ async function getRawInfo(videoId, { signal } = {}) {
   return info;
 }
 
-module.exports = { getFormats, getRawInfo, getInfo, getYtdlpPath, getFormatFilesize, parseFormats, detectKnownError };
+module.exports = { getFormats, getRawInfo, getInfo, getYtdlpPath, getYtdlpAuthArgs, getFormatFilesize, parseFormats, detectKnownError };

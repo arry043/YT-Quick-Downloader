@@ -38,6 +38,7 @@ module.exports = {
 
   // yt-dlp error patterns for known edge cases
   ERROR_PATTERNS: {
+    BOT_CHECK:       /Sign in to confirm you.?re not a bot|Use --cookies-from-browser or --cookies/i,
     AGE_RESTRICTED:  /Sign in to confirm your age/i,
     LIVE_STREAM:     /is a live event/i,
     UNAVAILABLE:     /Video unavailable|This video is not available/i,

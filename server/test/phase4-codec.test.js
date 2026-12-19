@@ -147,13 +147,14 @@ describe('Phase 4: Smart Codec Selection, Hardware Accel, Finalized MP4 & Seek V
     assert.equal(p4.outputContainer, 'webm');
     assert.ok(p4.warning);
 
-    // 5. VP9 4K + AAC in apple -> HEVC VideoToolbox finalized MP4 with 2s keyframes
+    // 5. VP9 4K + AAC in apple with explicit finalized delivery -> HEVC VideoToolbox finalized MP4 with 2s keyframes
     const p5 = await codecSelection.buildProcessingPlan({
       formats: [vp94kFmt, aacFmt],
       videoFormat: vp94kFmt,
       audioFormat: aacFmt,
       explicitFormatId: true,
       compatibilityMode: 'apple',
+      deliveryPreference: 'finalized',
     });
     assert.equal(p5.videoAction, 'transcode');
     assert.equal(p5.audioAction, 'copy');
@@ -176,7 +177,7 @@ describe('Phase 4: Smart Codec Selection, Hardware Accel, Finalized MP4 & Seek V
     const appSrv = http.createServer(async (req, res) => {
       await downloadService.streamDownload(
         'dQw4w9WgXcQ',
-        { formatId: '313', type: 'video', quality: '720p', compatibilityMode: 'apple', conversionQuality: 'balanced' },
+        { formatId: '313', type: 'video', quality: '720p', compatibilityMode: 'apple', conversionQuality: 'balanced', deliveryMode: 'finalized' },
         res,
         { title: 'Apple Compat Test' },
         { rawInfo }

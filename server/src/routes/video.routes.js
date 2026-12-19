@@ -13,6 +13,9 @@ const downloadRateLimiter = createDownloadRateLimiter();
 // GET /api/video/capabilities — Verified FFmpeg & hardware acceleration capabilities
 router.get('/capabilities', videoController.getCapabilities);
 
+// POST /api/video/estimate — Processing route and ETA estimation
+router.post('/estimate', videoController.estimateDownload);
+
 // GET /api/video/formats/:videoId — Available download formats
 router.get('/formats/:videoId', validateVideoId, videoController.getFormats);
 

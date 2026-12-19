@@ -28,6 +28,14 @@ function isFinalizedEnabled() {
   return String(process.env.ENABLE_FINALIZED_MP4 || 'true').toLowerCase() !== 'false';
 }
 
+function isLiveTranscodingEnabled() {
+  return String(process.env.ENABLE_LIVE_TRANSCODING || 'true').toLowerCase() !== 'false';
+}
+
+function isPreferLiveStreaming() {
+  return String(process.env.PREFER_LIVE_STREAMING || 'true').toLowerCase() !== 'false';
+}
+
 function isPreserveHdr() {
   return String(process.env.PRESERVE_HDR || 'true').toLowerCase() !== 'false';
 }
@@ -154,12 +162,12 @@ async function buildProcessingPlan({
     videoAction = 'copy';
     audioAction = 'copy';
     outputContainer = 'mp4';
-    if (deliveryPref === 'finalized' || mode === 'apple' || mode === 'editing') {
-      // Apple/Editing modes benefit from finalized +faststart indexing even for copy
-      deliveryMode = deliveryPref === 'live' || !isFinalizedEnabled() ? 'live' : 'finalized';
-      reason = deliveryMode === 'finalized'
-        ? `${switchedSource ? 'Selected compatible source; ' : ''}lossless finalized MP4 (+faststart) for reliable seeking`
-        : `${switchedSource ? 'Selected compatible source; ' : ''}stream-copying compatible ${srcVideoCodec.toUpperCase()} + ${srcAudioCodec.toUpperCase()}`;
+    if (deliveryPref === 'finalized' && isFinalizedEnabled()) {
+      deliveryMode = 'finalized';
+      reason = `${switchedSource ? 'Selected compatible source; ' : ''}lossless finalized MP4 (+faststart) per delivery preference`;
+    } else if (mode === 'editing' && deliveryPref === 'auto' && isFinalizedEnabled()) {
+      deliveryMode = 'finalized';
+      reason = `${switchedSource ? 'Selected compatible source; ' : ''}finalized MP4 (+faststart) for editor timeline seeking`;
     } else {
       deliveryMode = 'live';
       reason = switchedSource
@@ -171,12 +179,15 @@ async function buildProcessingPlan({
     audioAction = 'transcode';
     outputAudioCodec = 'aac';
     outputContainer = 'mp4';
-    deliveryMode = deliveryPref === 'live' || !isFinalizedEnabled() ? 'live' : 'finalized';
-    reason = `Video ${srcVideoCodec.toUpperCase()} copied; audio ${srcAudioCodec.toUpperCase()} converted to AAC-LC`;
+    deliveryMode = deliveryPref === 'finalized' && isFinalizedEnabled() ? 'finalized' : 'live';
+    reason = `Video ${srcVideoCodec.toUpperCase()} copied; audio ${srcAudioCodec.toUpperCase()} converted to AAC-LC (${deliveryMode})`;
   } else {
     // Video transcoding required for target compatibility mode (e.g. VP9 -> HEVC/H.264)
     const hwCaps = await hardwareAccel.detectCapabilities();
-    const targetCodec = selectTargetVideoCodec(mode, srcVideoCodec, hwCaps);
+    const targetCodec = selectTargetVideoCodec(mode, srcVideoCodec, hwCaps, {
+      height: chosenVideo?.height || 0,
+      isHdr,
+    });
     const selectedEnc = hardwareAccel.selectEncoder({
       targetCodec,
       hwPreference: hwPref,
@@ -191,8 +202,21 @@ async function buildProcessingPlan({
       audioAction = audioCompatible ? 'copy' : 'transcode';
       outputAudioCodec = audioCompatible ? srcAudioCodec : 'aac';
       outputContainer = 'mp4';
-      deliveryMode = isFinalizedEnabled() && deliveryPref !== 'live' ? 'finalized' : 'live';
-      reason = `${srcVideoCodec.toUpperCase()} source requires ${targetCodec.toUpperCase()} (${encoder}) for ${mode} compatibility`;
+
+      const canLiveTranscode = isLiveTranscodingEnabled() && isPreferLiveStreaming();
+      if (deliveryPref === 'finalized' && isFinalizedEnabled()) {
+        deliveryMode = 'finalized';
+      } else if (deliveryPref === 'live') {
+        deliveryMode = 'live';
+      } else if (mode === 'editing' && isFinalizedEnabled()) {
+        deliveryMode = 'finalized';
+      } else if (canLiveTranscode) {
+        deliveryMode = 'live';
+      } else {
+        deliveryMode = isFinalizedEnabled() ? 'finalized' : 'live';
+      }
+
+      reason = `${srcVideoCodec.toUpperCase()} source -> ${targetCodec.toUpperCase()} (${encoder}) for ${mode} compatibility (${deliveryMode})`;
     } else {
       // No compatible video encoder available; preserve original and warn
       videoAction = 'copy';
