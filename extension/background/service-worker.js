@@ -139,6 +139,10 @@ async function getApiConfig() {
     base: (settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL).replace(/\/+$/, ''),
     apiKey: (settings.apiKey || '').trim(),
     performanceMode: settings.performanceMode || 'auto',
+    compatibilityMode: settings.compatibilityMode || 'auto',
+    conversionQuality: settings.conversionQuality || 'balanced',
+    hardwareAcceleration: settings.hardwareAcceleration || 'auto',
+    deliveryMode: settings.deliveryMode || 'auto',
   };
 }
 
@@ -417,6 +421,13 @@ async function handleGetActiveDownloads() {
       continue;
     }
 
+    let serverProg = null;
+    if (info.cancelToken) {
+      serverProg = await apiRequest(`/video/download/${encodeURIComponent(rid)}/progress`, {
+        headers: { 'X-Cancel-Token': info.cancelToken },
+      }).catch(() => null);
+    }
+
     pending.push({
       clientId: info.clientId || '',
       attemptId: info.attemptId || '',
@@ -434,9 +445,12 @@ async function handleGetActiveDownloads() {
       filename: '',
       bytesReceived: 0,
       totalBytes: 0,
-      progress: null,
+      progress: serverProg?.progressPct ?? null,
       speedBps: 0,
-      etaSeconds: null,
+      etaSeconds: serverProg?.etaSeconds ?? null,
+      stage: serverProg?.stage || 'preparing',
+      encoder: serverProg?.encoder || '',
+      speedMultiplier: serverProg?.speedMultiplier ?? null,
       state: 'in_progress',
       status: STATUS.PREPARING,
       paused: false,
@@ -800,7 +814,14 @@ async function handleStartDownload(data, tabId) {
   // Clear cancellation flags for this clientId if this is a fresh retry attempt
   cancelledClientIds.delete(clientId);
 
-  const { base, performanceMode } = await getApiConfig();
+  const {
+    base,
+    performanceMode,
+    compatibilityMode,
+    conversionQuality,
+    hardwareAcceleration,
+    deliveryMode,
+  } = await getApiConfig();
 
   const safeTitle = (title || 'video')
     .replace(/[<>:"/\\|?*]/g, '_')
@@ -880,6 +901,10 @@ async function handleStartDownload(data, tabId) {
     quality: quality || '',
     title: title || '',
     mode: performanceMode || 'auto',
+    compatibilityMode: compatibilityMode || 'auto',
+    conversionQuality: conversionQuality || 'balanced',
+    hardwareAcceleration: hardwareAcceleration || 'auto',
+    deliveryMode: deliveryMode || 'auto',
     requestId: effectiveRequestId,
   });
   const downloadUrl = `${base}/video/download/${videoId}?${params.toString()}`;

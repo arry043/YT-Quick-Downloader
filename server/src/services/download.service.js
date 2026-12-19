@@ -15,6 +15,7 @@ const { DownloadMetrics } = require('./download-metrics.service');
 const { executeDirectStream } = require('./strategies/direct-stream.strategy');
 const { executeMuxStream } = require('./strategies/mux-stream.strategy');
 const { executeAudioStream } = require('./strategies/audio-stream.strategy');
+const { executeFinalizedMp4 } = require('./strategies/finalized-mp4.strategy');
 const { executeTemporaryFile } = require('./strategies/temporary-file.strategy');
 
 const VALID_MODES = new Set(['auto', 'standard', 'performance']);
@@ -133,6 +134,9 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
       }
       if (plan.strategy === 'mux-stream') {
         return await executeMuxStream(strategyArgs);
+      }
+      if (plan.strategy === 'finalized-mp4') {
+        return await executeFinalizedMp4(strategyArgs);
       }
       if (plan.strategy === 'audio-stream') {
         return await executeAudioStream(strategyArgs);

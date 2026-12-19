@@ -15,6 +15,7 @@ const path = require('path');
 const logger = require('../utils/logger');
 const { ERROR_PATTERNS, FORMAT_CACHE_TTL } = require('../utils/constants');
 const processManager = require('./process-manager.service');
+const { normalizeVideoCodec, normalizeAudioCodec } = require('./media/codec-compatibility.service');
 
 // In-memory cache for format data
 const formatCache = new Map();
@@ -206,6 +207,10 @@ function parseFormats(info) {
       if (seenQualities.has(key)) continue;
       seenQualities.add(key);
 
+      const normVCodec = normalizeVideoCodec(fmt.vcodec);
+      const normACodec = hasAudio ? normalizeAudioCodec(fmt.acodec) : 'aac';
+      const isCompatibleMp4 = normVCodec === 'h264' || normVCodec === 'hevc';
+
       videoFormats.push({
         formatId: fmt.format_id,
         type: 'video',
@@ -216,6 +221,10 @@ function parseFormats(info) {
         filesizeApprox: fmt.filesize_approx || null,
         vcodec: fmt.vcodec,
         acodec: hasAudio ? fmt.acodec : 'merged',
+        videoCodec: normVCodec,
+        audioCodec: normACodec,
+        dynamicRange: fmt.dynamic_range || 'SDR',
+        compatibility: isCompatibleMp4 ? 'compatible' : 'conversion_recommended',
         fps: fmt.fps,
         tbr: fmt.tbr,
       });

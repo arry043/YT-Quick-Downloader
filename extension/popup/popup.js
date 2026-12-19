@@ -20,7 +20,11 @@ document.addEventListener("DOMContentLoaded", async () => {
         videoTitle: document.getElementById("current-video-title"),
         quickDownloadBtn: document.getElementById("quick-download-btn"),
         preferredQuality: document.getElementById("preferred-quality"),
+        compatibilityMode: document.getElementById("compatibility-mode"),
         performanceMode: document.getElementById("performance-mode"),
+        conversionQuality: document.getElementById("conversion-quality"),
+        hardwareAccel: document.getElementById("hardware-accel"),
+        deliveryMode: document.getElementById("delivery-mode"),
         backendUrl: document.getElementById("backend-url"),
         saveSettingsBtn: document.getElementById("save-settings-btn"),
         clearHistoryBtn: document.getElementById("clear-history-btn"),
@@ -36,8 +40,20 @@ document.addEventListener("DOMContentLoaded", async () => {
         const response = await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.GET_SETTINGS);
         if (response?.settings) {
             els.preferredQuality.value = response.settings.preferredQuality || "1080p";
+            if (els.compatibilityMode) {
+                els.compatibilityMode.value = response.settings.compatibilityMode || "auto";
+            }
             if (els.performanceMode) {
                 els.performanceMode.value = response.settings.performanceMode || "auto";
+            }
+            if (els.conversionQuality) {
+                els.conversionQuality.value = response.settings.conversionQuality || "balanced";
+            }
+            if (els.hardwareAccel) {
+                els.hardwareAccel.value = response.settings.hardwareAcceleration || "auto";
+            }
+            if (els.deliveryMode) {
+                els.deliveryMode.value = response.settings.deliveryMode || "auto";
             }
             els.backendUrl.value = response.settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL;
         }
@@ -166,7 +182,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     els.saveSettingsBtn.addEventListener("click", async () => {
         const updates = {
             preferredQuality: els.preferredQuality.value,
+            compatibilityMode: els.compatibilityMode ? els.compatibilityMode.value : "auto",
             performanceMode: els.performanceMode ? els.performanceMode.value : "auto",
+            conversionQuality: els.conversionQuality ? els.conversionQuality.value : "balanced",
+            hardwareAcceleration: els.hardwareAccel ? els.hardwareAccel.value : "auto",
+            deliveryMode: els.deliveryMode ? els.deliveryMode.value : "auto",
             backendUrl: els.backendUrl.value.trim(),
         };
         try {

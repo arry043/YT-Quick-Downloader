@@ -88,6 +88,10 @@ async function executeMuxStream({
 
   const vCodecArgs = plan.copyVideo ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast'];
   const aCodecArgs = plan.copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'];
+  const outContainer = plan.processingPlan?.outputContainer === 'webm' ? 'webm' : 'mp4';
+  const containerArgs = outContainer === 'webm'
+    ? ['-f', 'webm', 'pipe:1']
+    : ['-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-flush_packets', '1', '-f', 'mp4', 'pipe:1'];
 
   const ffmpegArgs = [
     '-hide_banner',
@@ -98,10 +102,7 @@ async function executeMuxStream({
     '-map', '1:a:0',
     ...vCodecArgs,
     ...aCodecArgs,
-    '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
-    '-flush_packets', '1',
-    '-f', 'mp4',
-    'pipe:1',
+    ...containerArgs,
   ];
 
   const ffmpegProc = processManager.spawnManaged(getFfmpegPath(), ffmpegArgs, {
@@ -218,12 +219,12 @@ async function executeMuxStream({
 
   streamService.commitStreamHeaders(res, {
     statusCode: 200,
-    contentType: 'video/mp4',
+    contentType: outContainer === 'webm' ? 'video/webm' : 'video/mp4',
     filename,
     contentLength: null,
   });
 
-  logger.info(`[mux-stream] Streaming fragmented MP4 (copyVideo=${plan.copyVideo}, copyAudio=${plan.copyAudio}, mode=${performanceMode}) for ${filename}`);
+  logger.info(`[mux-stream] Streaming ${outContainer} (copyVideo=${plan.copyVideo}, copyAudio=${plan.copyAudio}, mode=${performanceMode}) for ${filename}`);
 
   const bytesDelivered = await streamService.pipeReadableToResponse(outputBridge, res, {
     maxBytes,
@@ -235,4 +236,4 @@ async function executeMuxStream({
   return { strategy: 'mux-stream', bytesDelivered };
 }
 
-module.exports = { executeMuxStream };
+module.exports = { executeMuxStream, openUpstreamStream };

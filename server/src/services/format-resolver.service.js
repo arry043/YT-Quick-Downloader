@@ -9,6 +9,7 @@
 const ytdlpService = require('./ytdlp.service');
 const { AUDIO_BITRATE_MAP } = require('../utils/constants');
 const { validateUpstreamUrl } = require('./stream.service');
+const codecSelection = require('./media/codec-selection.service');
 
 function isHttpProtocol(protocol) {
   if (!protocol) return false;
@@ -85,7 +86,15 @@ function pickVideoFormat(formats, { formatId, quality } = {}) {
  * @returns {Promise<Object>} Download plan
  */
 async function resolveDownloadPlan(videoId, options = {}, context = {}) {
-  const { formatId = null, type = 'video', quality = '' } = options;
+  const {
+    formatId = null,
+    type = 'video',
+    quality = '',
+    compatibilityMode = 'auto',
+    conversionQuality = 'balanced',
+    deliveryMode = 'auto',
+    hardwareAcceleration = 'auto',
+  } = options;
   const rawInfo = context.rawInfo || await ytdlpService.getRawInfo(videoId, { signal: context.signal });
 
   if (rawInfo.is_live) {
@@ -97,6 +106,7 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
 
   const formats = Array.isArray(rawInfo.formats) ? rawInfo.formats : [];
   const title = rawInfo.title || 'video';
+  const durationSec = rawInfo.duration || null;
 
   if (type === 'audio') {
     const requestedBitrate = AUDIO_BITRATE_MAP[quality] || '192k';
@@ -133,12 +143,13 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
     };
   }
 
-  // Video download
-  const videoFmt = pickVideoFormat(formats, { formatId, quality });
+  // Video download — run Smart Codec Selection Engine
+  let videoFmt = pickVideoFormat(formats, { formatId, quality });
   if (!videoFmt) {
     return {
       strategy: 'temporary-file',
       title,
+      durationSec,
       ext: 'mp4',
       contentType: 'video/mp4',
       videoFormat: null,
@@ -146,71 +157,110 @@ async function resolveDownloadPlan(videoId, options = {}, context = {}) {
     };
   }
 
-  const hasVideo = videoFmt.vcodec && videoFmt.vcodec !== 'none';
-  const hasAudio = videoFmt.acodec && videoFmt.acodec !== 'none';
-
-  // Strategy A: Combined audio+video progressive stream
-  if (hasVideo && hasAudio && videoFmt.url && isHttpProtocol(videoFmt.protocol)) {
-    await validateUpstreamUrl(videoFmt.url);
-    const ext = videoFmt.ext || 'mp4';
-    const contentType = ext === 'webm' ? 'video/webm' : ext === 'mkv' ? 'video/x-matroska' : 'video/mp4';
-    return {
-      strategy: 'direct-stream',
-      title,
-      ext,
-      contentType,
-      videoFormat: videoFmt,
-      httpHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
-    };
-  }
-
-  // Strategy B: Separate video + audio real-time muxing into fragmented MP4
   const explicitParts = formatId && String(formatId).includes('+') ? String(formatId).split('+') : [];
   let audioFmt = null;
   if (explicitParts[1]) {
     audioFmt = formats.find((f) => String(f.format_id) === explicitParts[1]) || null;
   }
   if (!audioFmt) {
-    audioFmt = pickBestAudioFormat(formats, { preferMp4Compatible: true });
+    const preferMp4 = compatibilityMode !== 'original';
+    audioFmt = pickBestAudioFormat(formats, { preferMp4Compatible: preferMp4 });
   }
 
+  const processingPlan = await codecSelection.buildProcessingPlan({
+    formats,
+    videoFormat: videoFmt,
+    audioFormat: audioFmt,
+    explicitFormatId: Boolean(formatId),
+    compatibilityMode,
+    conversionQuality,
+    deliveryPreference: deliveryMode,
+    hardwarePreference: hardwareAcceleration,
+  });
+
+  videoFmt = processingPlan.chosenVideoFormat || videoFmt;
+  audioFmt = processingPlan.chosenAudioFormat || audioFmt;
+
+  const hasVideo = videoFmt.vcodec && videoFmt.vcodec !== 'none';
+  const hasAudio = videoFmt.acodec && videoFmt.acodec !== 'none';
+
+  // Strategy A: Combined audio+video progressive stream (when copy + live)
   if (
-    hasVideo
-    && videoFmt.url && isHttpProtocol(videoFmt.protocol)
-    && audioFmt && audioFmt.url && isHttpProtocol(audioFmt.protocol)
+    processingPlan.deliveryMode === 'live'
+    && processingPlan.videoAction === 'copy'
+    && processingPlan.audioAction === 'copy'
+    && hasVideo && hasAudio && videoFmt.url && isHttpProtocol(videoFmt.protocol)
   ) {
-    await Promise.all([
-      validateUpstreamUrl(videoFmt.url),
-      validateUpstreamUrl(audioFmt.url),
-    ]);
-
-    const vcodec = String(videoFmt.vcodec || '').toLowerCase();
-    const acodec = String(audioFmt.acodec || '').toLowerCase();
-    const isMp4Video = vcodec.startsWith('avc1') || vcodec.startsWith('h264') || vcodec.startsWith('hev1') || vcodec.startsWith('hvc1') || vcodec.startsWith('vp09') || vcodec.startsWith('vp9') || vcodec.startsWith('av01');
-    const isMp4Audio = acodec.startsWith('mp4a') || acodec.startsWith('aac');
-
+    await validateUpstreamUrl(videoFmt.url);
+    const ext = videoFmt.ext || 'mp4';
+    const contentType = ext === 'webm' ? 'video/webm' : ext === 'mkv' ? 'video/x-matroska' : 'video/mp4';
     return {
-      strategy: 'mux-stream',
+      strategy: 'direct-stream',
       title,
-      ext: 'mp4',
-      contentType: 'video/mp4',
+      durationSec,
+      ext,
+      contentType,
       videoFormat: videoFmt,
-      audioFormat: audioFmt,
-      copyVideo: isMp4Video,
-      copyAudio: isMp4Audio,
-      videoHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
-      audioHeaders: audioFmt.http_headers || rawInfo.http_headers || {},
+      httpHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
+      processingPlan,
     };
+  }
+
+  // Validate both URLs for muxing or finalized MP4
+  const canStreamVideo = hasVideo && videoFmt.url && isHttpProtocol(videoFmt.protocol);
+  const canStreamAudio = hasAudio || (audioFmt && audioFmt.url && isHttpProtocol(audioFmt.protocol));
+
+  if (canStreamVideo && canStreamAudio) {
+    await validateUpstreamUrl(videoFmt.url);
+    if (!hasAudio && audioFmt?.url) {
+      await validateUpstreamUrl(audioFmt.url);
+    }
+
+    if (processingPlan.deliveryMode === 'finalized') {
+      const ext = processingPlan.outputContainer || 'mp4';
+      return {
+        strategy: 'finalized-mp4',
+        title,
+        durationSec,
+        ext,
+        contentType: ext === 'webm' ? 'video/webm' : 'video/mp4',
+        videoFormat: videoFmt,
+        audioFormat: hasAudio ? null : audioFmt,
+        videoHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
+        audioHeaders: audioFmt?.http_headers || rawInfo.http_headers || {},
+        processingPlan,
+      };
+    }
+
+    if (!hasAudio && audioFmt) {
+      const ext = processingPlan.outputContainer || 'mp4';
+      return {
+        strategy: 'mux-stream',
+        title,
+        durationSec,
+        ext,
+        contentType: ext === 'webm' ? 'video/webm' : 'video/mp4',
+        videoFormat: videoFmt,
+        audioFormat: audioFmt,
+        copyVideo: processingPlan.videoAction === 'copy',
+        copyAudio: processingPlan.audioAction === 'copy',
+        videoHeaders: videoFmt.http_headers || rawInfo.http_headers || {},
+        audioHeaders: audioFmt.http_headers || rawInfo.http_headers || {},
+        processingPlan,
+      };
+    }
   }
 
   // Strategy D: Controlled compatibility fallback
   return {
     strategy: 'temporary-file',
     title,
+    durationSec,
     ext: 'mp4',
     contentType: 'video/mp4',
     videoFormat: videoFmt,
     audioFormat: audioFmt,
+    processingPlan,
   };
 }
 

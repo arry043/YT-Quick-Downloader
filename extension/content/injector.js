@@ -458,10 +458,24 @@ const YTQD_Injector = (() => {
       `;
         }
 
+        const codecLabel = format.videoCodec && format.videoCodec !== "none"
+            ? format.videoCodec.toUpperCase()
+            : (format.ext?.toUpperCase() || "MP4");
+        const fpsLabel = format.fps ? `${Math.round(format.fps)} FPS` : "";
+        const hdrLabel = format.dynamicRange && format.dynamicRange !== "SDR" ? format.dynamicRange : "";
+        const compatLabel = format.type === "video" && format.compatibility === "compatible"
+            ? "Fast"
+            : format.type === "video" && format.compatibility === "conversion_recommended"
+              ? "VP9/AV1"
+              : "";
+
         item.innerHTML = `
       <div class="ytqd-format-info">
         <span class="ytqd-format-quality">${escapeHtml(format.quality)}</span>
-        <span class="ytqd-format-ext">${escapeHtml(format.ext?.toUpperCase() || "MP4")}</span>
+        <span class="ytqd-format-ext">${escapeHtml(codecLabel)}</span>
+        ${fpsLabel ? `<span class="ytqd-format-ext">${escapeHtml(fpsLabel)}</span>` : ""}
+        ${hdrLabel ? `<span class="ytqd-format-ext">${escapeHtml(hdrLabel)}</span>` : ""}
+        ${compatLabel ? `<span class="ytqd-format-size">${escapeHtml(compatLabel)}</span>` : ""}
       </div>
       <div class="ytqd-format-meta">
         <span class="ytqd-format-size" id="ytqd-size-${format.formatId}">${sizeHTML}</span>
@@ -953,6 +967,9 @@ const YTQD_Injector = (() => {
                 : null,
             state: raw.state || "in_progress",
             status: raw.status || "",
+            stage: raw.stage || "",
+            encoder: raw.encoder || "",
+            speedMultiplier: raw.speedMultiplier ?? null,
             paused: Boolean(raw.paused),
             canResume: Boolean(raw.canResume),
             startTime: toNumber(raw.startTime ?? raw.createdAt, Date.now()),
@@ -1112,7 +1129,17 @@ const YTQD_Injector = (() => {
         let isIndeterminate = isPending;
         let barWidth = 100;
 
-        if (!isPending && isPaused) {
+        if (isPending && (d.stage === "converting" || d.stage === "muxing" || d.stage === "finalizing")) {
+            const pct = d.progress !== null ? `${Math.round(d.progress)}%` : null;
+            percentText = pct || (d.stage === "finalizing" ? "Finalizing" : "Converting");
+            sizeText = d.encoder && d.encoder !== "copy"
+                ? `${d.stage === "finalizing" ? "Finalizing MP4" : "Converting"} (${d.encoder})`
+                : (d.stage === "finalizing" ? "Finalizing MP4…" : "Muxing media…");
+            speedText = d.speedMultiplier ? `${d.speedMultiplier.toFixed(2)}x` : "";
+            etaText = d.etaSeconds !== null ? `${formatEta(d.etaSeconds)} remaining` : "";
+            isIndeterminate = d.progress === null;
+            barWidth = d.progress !== null ? d.progress : 100;
+        } else if (!isPending && isPaused) {
             percentText = hasKnownSize && d.progress !== null ? `${Math.round(d.progress)}%` : "Paused";
             sizeText = hasKnownSize
                 ? `${formatFileSize(d.bytesReceived)} / ${formatFileSize(d.totalBytes)}`

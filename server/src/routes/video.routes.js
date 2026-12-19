@@ -10,11 +10,17 @@ const videoController = require('../controllers/video.controller');
 const router = Router();
 const downloadRateLimiter = createDownloadRateLimiter();
 
+// GET /api/video/capabilities — Verified FFmpeg & hardware acceleration capabilities
+router.get('/capabilities', videoController.getCapabilities);
+
 // GET /api/video/formats/:videoId — Available download formats
 router.get('/formats/:videoId', validateVideoId, videoController.getFormats);
 
 // POST /api/video/download-ticket — Issue short-lived single-purpose download ticket
 router.post('/download-ticket', videoController.issueDownloadTicket);
+
+// GET /api/video/download/:requestId/progress — Live processing/conversion progress
+router.get('/download/:requestId/progress', videoController.getDownloadProgress);
 
 // POST /api/video/download/:requestId/cancel — Cancel an active/pending download
 router.post('/download/:requestId/cancel', videoController.cancelDownload);

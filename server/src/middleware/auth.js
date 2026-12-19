@@ -54,9 +54,10 @@ function apiKeyAuth(req, res, next) {
     }
   }
 
-  // Allow cancel endpoint with X-Cancel-Token when API_KEY is set or unset
-  const isCancelRoute = /^\/download\/[^/]+\/cancel$/.test(req.path) && req.method === 'POST';
-  if (isCancelRoute && req.get('x-cancel-token')) {
+  // Allow cancel and progress endpoints with X-Cancel-Token
+  const isCancelOrProgressRoute = (/^\/download\/[^/]+\/cancel$/.test(req.path) && req.method === 'POST')
+    || (/^\/download\/[^/]+\/progress$/.test(req.path) && req.method === 'GET');
+  if (isCancelOrProgressRoute && req.get('x-cancel-token')) {
     req.cancelToken = req.get('x-cancel-token');
     if (!expectedKey || (providedKey && safeCompare(providedKey, expectedKey))) {
       req.authOwner = providedKey || 'public';

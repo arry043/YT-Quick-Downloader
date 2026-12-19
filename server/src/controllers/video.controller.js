@@ -6,6 +6,13 @@ const ytdlpService = require('../services/ytdlp.service');
 const downloadService = require('../services/download.service');
 const ticketService = require('../services/ticket.service');
 const processManager = require('../services/process-manager.service');
+const hardwareAccel = require('../services/media/hardware-acceleration.service');
+const {
+  validateMode,
+  validateConversionQuality,
+  validateDeliveryPreference,
+  validateHardwarePreference,
+} = require('../services/media/codec-compatibility.service');
 const logger = require('../utils/logger');
 const { sanitizeVideoId, sanitizeFormatId, sanitizeRequestId } = require('../utils/sanitize');
 
@@ -105,17 +112,68 @@ async function downloadVideoHead(req, res) {
 }
 
 /**
+ * GET /api/video/capabilities
+ * Returns detected FFmpeg hardware acceleration capabilities.
+ */
+async function getCapabilities(req, res, next) {
+  try {
+    const caps = await hardwareAccel.detectCapabilities();
+    return res.json(caps);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * GET /api/video/download/:requestId/progress
+ * Returns live ephemeral processing/conversion progress for an active request.
+ */
+async function getDownloadProgress(req, res, next) {
+  try {
+    const requestId = sanitizeRequestId(req.params.requestId);
+    if (!requestId) {
+      return res.status(400).json({ error: 'Invalid requestId parameter.' });
+    }
+    const cancelToken = req.cancelToken || req.get('x-cancel-token') || null;
+    const progress = processManager.getRequestProgress(requestId, {
+      ownerToken: req.authOwner || 'public',
+      cancelToken,
+    });
+    if (!progress) {
+      return res.status(404).json({ error: 'Progress not found for requestId.' });
+    }
+    return res.json({ requestId, ...progress });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
  * GET /api/video/download/:videoId?formatId=...&type=...&quality=...
  * Streams the download to the client.
  */
 async function downloadVideo(req, res, next) {
   try {
     const { videoId } = req;
-    const { formatId, type, quality, title, mode } = req.query;
+    const {
+      formatId,
+      type,
+      quality,
+      title,
+      mode,
+      compatibilityMode,
+      conversionQuality,
+      deliveryMode,
+      hardwareAcceleration,
+    } = req.query;
     const safeType = type === 'audio' ? 'audio' : 'video';
     const safeFormatId = formatId ? sanitizeFormatId(String(formatId)) : null;
     const safeQuality = typeof quality === 'string' ? quality.slice(0, 40) : '';
     const safeMode = typeof mode === 'string' ? mode.slice(0, 20) : '';
+    const safeCompatMode = validateMode(compatibilityMode);
+    const safeConvQuality = validateConversionQuality(conversionQuality);
+    const safeDeliveryMode = validateDeliveryPreference(deliveryMode);
+    const safeHwAccel = validateHardwarePreference(hardwareAcceleration);
 
     if (formatId && !safeFormatId) {
       return res.status(400).json({ error: 'Invalid formatId parameter.' });
@@ -124,13 +182,25 @@ async function downloadVideo(req, res, next) {
     const rawReqId = req.downloadTicket?.requestId || req.get('x-request-id') || req.query.requestId;
     const requestId = rawReqId ? sanitizeRequestId(String(rawReqId)) : null;
 
-    logger.info(`Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}, mode=${safeMode || 'auto'}, requestId=${requestId || 'auto'}`);
+    logger.info(
+      `Starting download: video=${videoId}, format=${safeFormatId}, type=${safeType}, quality=${safeQuality}, `
+      + `mode=${safeMode || 'auto'}, compat=${safeCompatMode}, delivery=${safeDeliveryMode}, requestId=${requestId || 'auto'}`
+    );
 
     const videoInfo = { title: title || 'video' };
 
     await downloadService.streamDownload(
       videoId,
-      { formatId: safeFormatId, type: safeType, quality: safeQuality, performanceMode: safeMode },
+      {
+        formatId: safeFormatId,
+        type: safeType,
+        quality: safeQuality,
+        performanceMode: safeMode,
+        compatibilityMode: safeCompatMode,
+        conversionQuality: safeConvQuality,
+        deliveryMode: safeDeliveryMode,
+        hardwareAcceleration: safeHwAccel,
+      },
       res,
       videoInfo,
       {
@@ -206,6 +276,8 @@ async function getFilesize(req, res, next) {
 
 module.exports = {
   getFormats,
+  getCapabilities,
+  getDownloadProgress,
   issueDownloadTicket,
   cancelDownload,
   downloadVideoHead,

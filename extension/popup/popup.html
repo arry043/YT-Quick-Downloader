@@ -59,6 +59,16 @@
         </select>
       </div>
       <div class="setting-row">
+        <label for="compatibility-mode">Compatibility</label>
+        <select id="compatibility-mode">
+          <option value="auto" selected>Smart Auto (Recommended)</option>
+          <option value="original">Original Quality (Fastest)</option>
+          <option value="universal">Universal (H.264)</option>
+          <option value="apple">Apple Optimized (HEVC)</option>
+          <option value="editing">Editing Friendly</option>
+        </select>
+      </div>
+      <div class="setting-row">
         <label for="performance-mode">Download Mode</label>
         <select id="performance-mode">
           <option value="auto" selected>Auto (Recommended)</option>
@@ -66,6 +76,34 @@
           <option value="performance">Performance</option>
         </select>
       </div>
+      <details class="advanced-settings" style="margin-bottom:8px;">
+        <summary style="cursor:pointer;font-size:11px;color:#888;margin-bottom:6px;">Advanced Media Options</summary>
+        <div class="setting-row">
+          <label for="conversion-quality">Conversion Quality</label>
+          <select id="conversion-quality">
+            <option value="efficient">Efficient</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="high">High Quality</option>
+            <option value="maximum">Maximum Quality</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="hardware-accel">Hardware Accel</label>
+          <select id="hardware-accel">
+            <option value="auto" selected>Auto (Recommended)</option>
+            <option value="enabled">Enabled when supported</option>
+            <option value="disabled">Disabled (Software)</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="delivery-mode">Delivery Mode</label>
+          <select id="delivery-mode">
+            <option value="auto" selected>Auto</option>
+            <option value="live">Live Streaming</option>
+            <option value="finalized">Finalized MP4</option>
+          </select>
+        </div>
+      </details>
       <div class="setting-row">
         <label for="backend-url">Backend URL</label>
         <input type="text" id="backend-url" value="http://localhost:3000/api" placeholder="http://localhost:3000/api">

@@ -24,6 +24,54 @@ const activeRequests = new Map();
 const cancelledTombstones = new Map();
 const terminalRequests = new Map();
 let activeDownloadCount = 0;
+let activeTranscodeCount = 0;
+let activeRemuxCount = 0;
+
+function getMaxConcurrentTranscodes() {
+  const parsed = parseInt(process.env.MAX_CONCURRENT_TRANSCODES, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+}
+
+function getMaxConcurrentRemuxes() {
+  const parsed = parseInt(process.env.MAX_CONCURRENT_REMUXES, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3;
+}
+
+function acquireProcessingSlot(kind = 'remux') {
+  if (kind === 'transcode') {
+    const maxT = getMaxConcurrentTranscodes();
+    if (activeTranscodeCount >= maxT) {
+      const err = new Error('Server transcode capacity reached. Please wait for the current conversion to finish.');
+      err.statusCode = 429;
+      err.expose = true;
+      throw err;
+    }
+    activeTranscodeCount += 1;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        activeTranscodeCount = Math.max(0, activeTranscodeCount - 1);
+      }
+    };
+  }
+
+  const maxR = getMaxConcurrentRemuxes();
+  if (activeRemuxCount >= maxR) {
+    const err = new Error('Server remux capacity reached. Please try again shortly.');
+    err.statusCode = 429;
+    err.expose = true;
+    throw err;
+  }
+  activeRemuxCount += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      activeRemuxCount = Math.max(0, activeRemuxCount - 1);
+    }
+  };
+}
 
 function getMaxConcurrentDownloads() {
   const parsed = parseInt(process.env.MAX_CONCURRENT_DOWNLOADS, 10);
@@ -252,6 +300,7 @@ function registerRequest(requestId, { videoId, ownerToken, cancelToken } = {}) {
     streams: new Set(),
     tempDirs: new Set(),
     cancelled: false,
+    progress: null,
     createdAt: Date.now(),
     addChild(proc) {
       if (!proc) return;
@@ -476,8 +525,44 @@ function cleanupOrphanTempDirs(maxAgeMs = ORPHAN_TEMP_MAX_AGE_MS) {
   }
 }
 
+function updateRequestProgress(requestId, progressPatch) {
+  const entry = activeRequests.get(requestId);
+  if (!entry) return;
+  entry.progress = {
+    ...(entry.progress || {}),
+    ...progressPatch,
+    updatedAt: Date.now(),
+  };
+}
+
+function getRequestProgress(requestId, { ownerToken, cancelToken } = {}) {
+  if (!requestId) return null;
+  const callerOwnerHash = hashOwnerToken(ownerToken);
+  const callerCancelHash = cancelToken ? hashOwnerToken(cancelToken) : null;
+
+  const entry = activeRequests.get(requestId);
+  if (entry) {
+    const ownerMatches = entry.ownerHash === callerOwnerHash;
+    const cancelMatches = Boolean(entry.cancelTokenHash && callerCancelHash && entry.cancelTokenHash === callerCancelHash);
+    if (!ownerMatches && !cancelMatches) {
+      const err = new Error('Forbidden');
+      err.statusCode = 403;
+      err.expose = true;
+      throw err;
+    }
+    return entry.progress || { stage: 'preparing' };
+  }
+
+  const terminal = terminalRequests.get(requestId);
+  if (terminal) {
+    return { stage: terminal.outcome === 'already_completed' ? 'completed' : terminal.outcome === 'already_failed' ? 'failed' : 'cancelled' };
+  }
+  return null;
+}
+
 module.exports = {
   acquireSlot,
+  acquireProcessingSlot,
   getActiveCount,
   spawnManaged,
   terminateProcess,
@@ -485,6 +570,8 @@ module.exports = {
   registerRequest,
   cleanupRequest,
   cancelRequest,
+  updateRequestProgress,
+  getRequestProgress,
   terminateAll,
   cleanupOrphanTempDirs,
   getDownloadBaseDir,
