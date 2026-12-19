@@ -229,6 +229,7 @@ const YTQD_Storage = {
     return {
       preferredQuality: '1080p',
       preferredFormat: 'mp4',
+      performanceMode: 'auto',
       backendUrl: (typeof YTQD_CONSTANTS !== 'undefined' ? YTQD_CONSTANTS.API_BASE_URL : 'http://localhost:3000/api'),
       apiKey: '',
       showToastNotifications: true,

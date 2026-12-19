@@ -20,6 +20,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         videoTitle: document.getElementById("current-video-title"),
         quickDownloadBtn: document.getElementById("quick-download-btn"),
         preferredQuality: document.getElementById("preferred-quality"),
+        performanceMode: document.getElementById("performance-mode"),
         backendUrl: document.getElementById("backend-url"),
         saveSettingsBtn: document.getElementById("save-settings-btn"),
         clearHistoryBtn: document.getElementById("clear-history-btn"),
@@ -35,6 +36,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         const response = await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.GET_SETTINGS);
         if (response?.settings) {
             els.preferredQuality.value = response.settings.preferredQuality || "1080p";
+            if (els.performanceMode) {
+                els.performanceMode.value = response.settings.performanceMode || "auto";
+            }
             els.backendUrl.value = response.settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL;
         }
     } catch {
@@ -162,6 +166,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     els.saveSettingsBtn.addEventListener("click", async () => {
         const updates = {
             preferredQuality: els.preferredQuality.value,
+            performanceMode: els.performanceMode ? els.performanceMode.value : "auto",
             backendUrl: els.backendUrl.value.trim(),
         };
         try {

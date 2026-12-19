@@ -138,6 +138,7 @@ async function getApiConfig() {
   return {
     base: (settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL).replace(/\/+$/, ''),
     apiKey: (settings.apiKey || '').trim(),
+    performanceMode: settings.performanceMode || 'auto',
   };
 }
 
@@ -799,7 +800,7 @@ async function handleStartDownload(data, tabId) {
   // Clear cancellation flags for this clientId if this is a fresh retry attempt
   cancelledClientIds.delete(clientId);
 
-  const { base } = await getApiConfig();
+  const { base, performanceMode } = await getApiConfig();
 
   const safeTitle = (title || 'video')
     .replace(/[<>:"/\\|?*]/g, '_')
@@ -878,6 +879,7 @@ async function handleStartDownload(data, tabId) {
     type: type || 'video',
     quality: quality || '',
     title: title || '',
+    mode: performanceMode || 'auto',
     requestId: effectiveRequestId,
   });
   const downloadUrl = `${base}/video/download/${videoId}?${params.toString()}`;
