@@ -83,8 +83,11 @@ describe('Phase 3 Regression: Metrics, Bottleneck Detection, Idempotent Cancella
 
   it('Idempotent cancellation: handles Chrome disconnect before /cancel, duplicate /cancel, and post-completion /cancel', async () => {
     const payload = crypto.randomBytes(2 * 1024 * 1024);
+    const ranges = new Set();
     const baseUrl = await startServer((req, res) => {
       const m = (req.headers.range || '').match(/bytes=(\d+)-(\d*)/);
+      assert.ok(!ranges.has(req.headers.range), "Unexpected duplicate range");
+      ranges.add(req.headers.range);
       if (m) {
         const start = parseInt(m[1], 10);
         const end = m[2] ? parseInt(m[2], 10) : payload.length - 1;

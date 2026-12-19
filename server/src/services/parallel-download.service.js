@@ -156,8 +156,9 @@ async function createParallelMediaStream({
     if (metrics) {
       metrics.addNetworkBytes(segments[0].preseeded.length, { isAudio, isRetry: false });
     }
-    orderedStream.addSegment(0, [segments[0].preseeded]);
+    // addSegment can synchronously call onDrain. Never schedule the probe byte again.
     nextSegmentIdx = 1;
+    orderedStream.addSegment(0, [segments[0].preseeded]);
   }
 
   function abortAll() {

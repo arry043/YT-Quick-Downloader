@@ -169,6 +169,7 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
   } finally {
     clearTimeout(timeoutTimer);
     res.removeListener('close', onResClose);
+    metrics.beginCleanup(entry.cancelled || terminalOutcome === 'already_cancelled');
     const cleanupRes = await processManager.cleanupRequest(entry, { terminalOutcome });
     metrics.finish({
       cancelled: entry.cancelled || terminalOutcome === 'already_cancelled',

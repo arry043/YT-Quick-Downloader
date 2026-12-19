@@ -205,6 +205,9 @@ class DownloadMetrics {
     bufferPct,
     nodeCpuPct,
   }) {
+    if (this.cleanupState) {
+      return { classification: this.cleanupState, confidence: 'high', reason: 'Request cleanup in progress' };
+    }
     if (elapsedMs < 1500) {
       return {
         classification: 'initializing',
@@ -219,6 +222,10 @@ class DownloadMetrics {
         confidence: 'low',
         reason: 'Fewer than 64 KiB transferred',
       };
+    }
+
+    if ([netTotalBps, ffInBps, ffOutBps, httpOutBps].every(rate => rate === 0)) {
+      return { classification: 'idle', confidence: 'high', reason: 'No media transferred this interval' };
     }
 
     let candidate;
@@ -398,6 +405,10 @@ class DownloadMetrics {
       + `Resources: Conns=${this.activeConnections} | OrderedBuf=${s.orderedBufMb.toFixed(1)}/${s.maxOrderedBufMb.toFixed(0)} MiB | GlobalBuf=${s.globalBufMb.toFixed(1)}/${s.maxGlobalBufMb.toFixed(0)} MiB | RSS=${s.rssMb.toFixed(0)} MiB | NodeCPU=${s.nodeCpuPct.toFixed(0)}% | Backpressure=${s.backpressurePct.toFixed(1)}%\n`
       + `Diagnosis: Bottleneck=${s.diagnosis.classification} | Confidence=${s.diagnosis.confidence} | Reason="${s.diagnosis.reason}"`
     );
+  }
+
+  beginCleanup(cancelled) {
+    this.cleanupState = cancelled ? 'cancelling' : 'cleanup';
   }
 
   finish({ cancelled = false, cleanupDurationMs = null } = {}) {

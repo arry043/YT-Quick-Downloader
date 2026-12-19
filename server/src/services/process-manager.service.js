@@ -294,7 +294,7 @@ async function cleanupRequest(entry, { terminalOutcome = null } = {}) {
 
   entry._cleanupPromise = (async () => {
     const t0 = Date.now();
-    activeRequests.delete(entry.requestId);
+    // Keep ownership and duplicate checks live until terminal state is published.
 
     const activeStreams = entry.streams.size;
     const activeProcs = entry.children.size;
@@ -308,38 +308,42 @@ async function cleanupRequest(entry, { terminalOutcome = null } = {}) {
         if (!stream.destroyed) stream.destroy();
       } catch { /* ignore */ }
     }
-    entry.streams.clear();
+    for (const stream of entry.streams) {
+      if (stream.destroyed) entry.streams.delete(stream);
+    }
 
     const terminations = [...entry.children].map((proc) => terminateProcess(proc));
     await Promise.all(terminations);
-    entry.children.clear();
+    // addChild removes children only on exit/close, even if termination times out.
 
     for (const dir of [...entry.tempDirs]) {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
+        entry.tempDirs.delete(dir);
       } catch (err) {
         logger.warn(`Failed to cleanup temp dir ${dir}: ${err.message}`);
       }
     }
-    entry.tempDirs.clear();
+
 
     const outcome = terminalOutcome || (entry.cancelled ? 'already_cancelled' : 'already_completed');
     if (terminalRequests.size >= MAX_TERMINAL_REQUESTS) {
       const oldest = terminalRequests.keys().next().value;
       if (oldest) terminalRequests.delete(oldest);
     }
+    const durationMs = Date.now() - t0;
+    const cleanupComplete = entry.streams.size === 0 && entry.children.size === 0 && entry.tempDirs.size === 0;
+    activeRequests.delete(entry.requestId);
     terminalRequests.set(entry.requestId, {
+      cleanupComplete,
       outcome,
       ownerHash: entry.ownerHash,
       cancelTokenHash: entry.cancelTokenHash,
       finishedAt: Date.now(),
     });
 
-    const durationMs = Date.now() - t0;
-    const cleanupComplete = entry.streams.size === 0 && entry.children.size === 0 && entry.tempDirs.size === 0;
-
     if (String(process.env.ENABLE_DOWNLOAD_METRICS || '').toLowerCase() === 'true') {
-      logger.info(`[CLEANUP_COMPLETE] requestId=${entry.requestId} activeProcesses=0 activeStreams=0 cleanupComplete=${cleanupComplete} durationMs=${durationMs}`);
+      logger.info(`[CLEANUP_COMPLETE] requestId=${entry.requestId} activeProcesses=${entry.children.size} activeStreams=${entry.streams.size} tempDirs=${entry.tempDirs.size} cleanupComplete=${cleanupComplete} durationMs=${durationMs}`);
     }
 
     return { cleanupComplete, durationMs };
@@ -378,7 +382,7 @@ async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
         found: true,
         cancelled: terminal.outcome === 'already_cancelled',
         outcome: terminal.outcome,
-        cleanupComplete: true,
+        cleanupComplete: terminal.cleanupComplete,
       };
     }
 
@@ -392,7 +396,7 @@ async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
       cancelled: true,
       tombstone: true,
       outcome: 'cancellation_pending',
-      cleanupComplete: true,
+      cleanupComplete: false,
     };
   }
 
@@ -404,6 +408,15 @@ async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
     err.statusCode = 403;
     err.expose = true;
     throw err;
+  }
+
+  if (entry._cleanupPromise) {
+    return {
+      found: true,
+      cancelled: entry.cancelled,
+      outcome: entry.cancelled ? 'cancellation_pending' : 'cleanup_pending',
+      cleanupComplete: false,
+    };
   }
 
   const wasAlreadyCancelled = entry.cancelled;
