@@ -3,7 +3,7 @@
  * Persistent storage for download history, settings, and preferences.
  */
 
-/* global chrome, window, YTQD_CONSTANTS */
+/* global chrome, globalThis, YTQD_CONSTANTS */
 
 const YTQD_Storage = {
   // ──────────────────────────────────────────
@@ -45,47 +45,138 @@ const YTQD_Storage = {
   },
 
   // ──────────────────────────────────────────
-  // Download History
+  // Download History (client-owned, keyed by clientId)
   // ──────────────────────────────────────────
 
   /**
-   * Get full download history array.
+   * Get full download history array (newest first).
+   * Migrates legacy `ytqd_history` entries if `downloadHistory` is absent.
    * @returns {Promise<Array>}
    */
   async getHistory() {
-    const { ytqd_history } = await this.get('ytqd_history');
-    return ytqd_history || [];
+    const data = await this.get(['downloadHistory', 'ytqd_history']);
+    if (Array.isArray(data.downloadHistory)) {
+      return data.downloadHistory;
+    }
+    if (Array.isArray(data.ytqd_history) && data.ytqd_history.length > 0) {
+      const migrated = data.ytqd_history.map((item) => ({
+        clientId: item.clientId || item.id || `ytqd_${item.timestamp || Date.now()}_legacy`,
+        chromeDownloadId: item.chromeDownloadId ?? null,
+        videoId: item.videoId || '',
+        formatId: item.formatId || '',
+        type: item.type || 'video',
+        quality: item.quality || '—',
+        ext: item.ext || item.format || 'mp4',
+        title: item.title || 'Video',
+        status: item.status === 'complete' ? 'completed' : (item.status || 'completed'),
+        bytesReceived: Number(item.bytesReceived || item.size || 0),
+        totalBytes: Number(item.totalBytes || item.size || 0),
+        progress: item.status === 'complete' ? 100 : Number(item.progress || 0),
+        speed: Number(item.speed || 0),
+        eta: item.eta ?? null,
+        error: item.error || null,
+        createdAt: item.createdAt || item.timestamp || Date.now(),
+        updatedAt: item.updatedAt || item.timestamp || Date.now(),
+      }));
+      await this.set({ downloadHistory: migrated });
+      return migrated;
+    }
+    return [];
   },
 
   /**
-   * Add a download entry to history.
-   * @param {Object} entry - { videoId, title, quality, format, size, timestamp, status }
+   * Upsert a history record in place by clientId (or chromeDownloadId).
+   * Never stores raw download URLs or API keys.
+   * @param {Object} patch
+   * @returns {Promise<Array>} Updated history array
    */
-  async addToHistory(entry) {
+  async upsertHistoryRecord(patch) {
     const history = await this.getHistory();
     const maxHistory = (typeof YTQD_CONSTANTS !== 'undefined')
       ? YTQD_CONSTANTS.MAX_HISTORY
       : 100;
+    const now = Date.now();
 
-    history.unshift({
-      ...entry,
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      timestamp: Date.now(),
+    const idx = history.findIndex((item) => {
+      if (patch.clientId && item.clientId === patch.clientId) return true;
+      if (
+        typeof patch.chromeDownloadId === 'number'
+        && item.chromeDownloadId === patch.chromeDownloadId
+      ) {
+        return true;
+      }
+      return false;
     });
 
-    // Trim to max history size
+    if (idx !== -1) {
+      const existing = history[idx];
+      history[idx] = {
+        ...existing,
+        ...patch,
+        clientId: existing.clientId || patch.clientId,
+        createdAt: existing.createdAt || patch.createdAt || now,
+        updatedAt: now,
+      };
+    } else {
+      const clientId = patch.clientId || (
+        typeof YTQD_CONSTANTS !== 'undefined'
+          ? YTQD_CONSTANTS.generateClientId()
+          : `ytqd_${now}_${Math.random().toString(36).slice(2, 8)}`
+      );
+      history.unshift({
+        clientId,
+        chromeDownloadId: null,
+        videoId: '',
+        formatId: '',
+        type: 'video',
+        quality: '—',
+        ext: 'mp4',
+        title: 'Video',
+        status: 'preparing',
+        bytesReceived: 0,
+        totalBytes: 0,
+        progress: 0,
+        speed: 0,
+        eta: null,
+        error: null,
+        ...patch,
+        createdAt: patch.createdAt || now,
+        updatedAt: now,
+      });
+    }
+
     if (history.length > maxHistory) {
       history.length = maxHistory;
     }
 
-    await this.set({ ytqd_history: history });
+    await this.set({ downloadHistory: history });
+    return history;
+  },
+
+  /**
+   * Find a single history record by clientId or chromeDownloadId.
+   */
+  async findHistoryRecord({ clientId, chromeDownloadId } = {}) {
+    const history = await this.getHistory();
+    return history.find((item) => {
+      if (clientId && item.clientId === clientId) return true;
+      if (typeof chromeDownloadId === 'number' && item.chromeDownloadId === chromeDownloadId) return true;
+      return false;
+    }) || null;
+  },
+
+  /**
+   * Add a download entry to history (wrapper over upsertHistoryRecord).
+   */
+  async addToHistory(entry) {
+    return this.upsertHistoryRecord(entry);
   },
 
   /**
    * Clear all download history.
    */
   async clearHistory() {
-    await this.set({ ytqd_history: [] });
+    await this.set({ downloadHistory: [], ytqd_history: [] });
   },
 
   // ──────────────────────────────────────────
@@ -101,7 +192,8 @@ const YTQD_Storage = {
     return {
       preferredQuality: '1080p',
       preferredFormat: 'mp4',
-      backendUrl: 'http://localhost:3000/api',
+      backendUrl: (typeof YTQD_CONSTANTS !== 'undefined' ? YTQD_CONSTANTS.API_BASE_URL : 'http://localhost:3000/api'),
+      apiKey: '',
       showToastNotifications: true,
       autoSelectBestQuality: false,
       ...ytqd_settings,
@@ -184,6 +276,6 @@ const YTQD_Storage = {
   },
 };
 
-if (typeof window !== 'undefined') {
-  window.YTQD_Storage = YTQD_Storage;
+if (typeof globalThis !== 'undefined') {
+  globalThis.YTQD_Storage = YTQD_Storage;
 }

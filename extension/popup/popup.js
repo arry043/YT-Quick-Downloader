@@ -3,15 +3,13 @@
  * Manages settings, download history display, and quick download actions.
  */
 
-/* global chrome */
+/* global chrome, YTQD_CONSTANTS, YTQD_Messaging */
 
 // Set logo image path for Chrome extension context
 function initializeLogo() {
     const logo = document.getElementById("ytqd-popup-logo");
     if (logo && chrome && chrome.runtime && chrome.runtime.getURL) {
-        logo.src = chrome.runtime.getURL(
-            "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-        );
+        logo.src = chrome.runtime.getURL("icons/icon-48.png");
     }
 }
 
@@ -32,12 +30,12 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     // ── Load Settings ──
     try {
-        const response = await sendMessage("GET_SETTINGS");
+        const response = await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.GET_SETTINGS);
         if (response?.settings) {
             els.preferredQuality.value =
                 response.settings.preferredQuality || "1080p";
             els.backendUrl.value =
-                response.settings.backendUrl || "http://localhost:3000/api";
+                response.settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL;
         }
     } catch {
         /* use defaults */
@@ -49,9 +47,9 @@ document.addEventListener("DOMContentLoaded", async () => {
             active: true,
             currentWindow: true,
         });
-        if (tab?.url?.includes("youtube.com/watch")) {
+        if (tab?.url && YTQD_CONSTANTS.isSupportedYouTubeUrl(tab.url)) {
             const resp = await chrome.tabs.sendMessage(tab.id, {
-                action: "GET_CURRENT_VIDEO",
+                action: YTQD_CONSTANTS.MSG.GET_CURRENT_VIDEO,
                 data: {},
             });
             if (resp?.videoId) {
@@ -75,10 +73,49 @@ document.addEventListener("DOMContentLoaded", async () => {
         /* not on a YouTube video page */
     }
 
-    // ── Load History ──
+    // ── Load History & Subscribe to Live Updates ──
     await loadHistory();
     const historyRefreshTimer = setInterval(loadHistory, 1500);
-    window.addEventListener("unload", () => clearInterval(historyRefreshTimer));
+    window.addEventListener("pagehide", () => clearInterval(historyRefreshTimer));
+
+    chrome.runtime.onMessage.addListener((message) => {
+        if (message?.action === YTQD_CONSTANTS.MSG.HISTORY_UPDATED && Array.isArray(message.data?.history)) {
+            renderHistory(message.data.history);
+        }
+    });
+
+    // ── Delegated Cancel / Retry Actions ──
+    els.historyList.addEventListener("click", async (e) => {
+        const cancelBtn = e.target.closest(".history-cancel-btn");
+        if (cancelBtn) {
+            const clientId = cancelBtn.getAttribute("data-client-id") || "";
+            const didRaw = cancelBtn.getAttribute("data-download-id");
+            const chromeDownloadId = didRaw && /^\d+$/.test(didRaw) ? Number(didRaw) : null;
+            cancelBtn.disabled = true;
+            try {
+                await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.CANCEL_DOWNLOAD, {
+                    clientId,
+                    chromeDownloadId,
+                });
+            } catch {
+                cancelBtn.disabled = false;
+            }
+            return;
+        }
+
+        const retryBtn = e.target.closest(".history-retry-btn");
+        if (retryBtn) {
+            const clientId = retryBtn.getAttribute("data-client-id") || "";
+            retryBtn.disabled = true;
+            try {
+                await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.RETRY_DOWNLOAD, {
+                    clientId,
+                });
+            } catch {
+                retryBtn.disabled = false;
+            }
+        }
+    });
 
     // ── Save Settings ──
     els.saveSettingsBtn.addEventListener("click", async () => {
@@ -87,7 +124,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             backendUrl: els.backendUrl.value.trim(),
         };
         try {
-            await sendMessage("UPDATE_SETTINGS", updates);
+            await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.UPDATE_SETTINGS, updates);
             els.saveSettingsBtn.textContent = "✓ Saved";
             setTimeout(() => {
                 els.saveSettingsBtn.textContent = "Save Settings";
@@ -103,7 +140,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     // ── Clear History ──
     els.clearHistoryBtn.addEventListener("click", async () => {
         try {
-            await sendMessage("CLEAR_HISTORY");
+            await YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.CLEAR_HISTORY);
             els.historyList.innerHTML =
                 '<p class="empty-history">No downloads yet</p>';
         } catch {
@@ -115,102 +152,112 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     async function loadHistory() {
         try {
-            const [historyResponse, activeResponse] = await Promise.all([
-                sendMessage("GET_HISTORY"),
-                sendMessage("GET_ACTIVE_DOWNLOADS"),
-            ]);
-
-            const history = historyResponse?.history || [];
-            const activeDownloads = (activeResponse?.downloads || []).filter(
-                (d) => d && d.state !== "complete" && d.state !== "interrupted",
+            const historyResponse = await YTQD_Messaging.sendToBackground(
+                YTQD_CONSTANTS.MSG.GET_HISTORY,
             );
-
-            if (history.length === 0 && activeDownloads.length === 0) {
-                els.historyList.innerHTML =
-                    '<p class="empty-history">No downloads yet</p>';
-                return;
-            }
-
-            els.historyList.innerHTML = "";
-
-            if (activeDownloads.length > 0) {
-                const activeLabel = document.createElement("p");
-                activeLabel.className = "history-group-label";
-                activeLabel.textContent = "Active Downloads";
-                els.historyList.appendChild(activeLabel);
-
-                activeDownloads
-                    .sort((a, b) => (a.startTime || 0) - (b.startTime || 0))
-                    .slice(0, 6)
-                    .forEach((item) => {
-                        const bytesReceived = Math.max(
-                            0,
-                            Number(item.bytesReceived || 0),
-                        );
-                        const totalBytesRaw = Number(item.totalBytes || 0);
-                        const totalBytes =
-                            totalBytesRaw > 0 ? totalBytesRaw : 0;
-                        let progress = Number(item.progress || 0);
-                        if (totalBytes > 0) {
-                            progress = (bytesReceived / totalBytes) * 100;
-                        }
-                        progress = Math.min(100, Math.max(0, progress));
-
-                        const metaParts = [
-                            item.quality || "—",
-                            totalBytes > 0
-                                ? `${formatFileSize(bytesReceived)} / ${formatFileSize(totalBytes)}`
-                                : `${formatFileSize(bytesReceived)} / Unknown`,
-                            formatSpeed(item.speedBps || 0),
-                            `ETA ${formatEta(item.etaSeconds)}`,
-                        ];
-
-                        const div = document.createElement("div");
-                        div.className = "history-item active-item";
-                        div.innerHTML = `
-              <div class="history-info">
-                <div class="history-title">${escapeHtml(item.title || item.videoId || "Video")}</div>
-                <div class="history-meta">${escapeHtml(metaParts.join(" • "))}</div>
-                <div class="history-progress"><span style="width:${progress.toFixed(2)}%"></span></div>
-              </div>
-              <span class="history-status active">${Math.round(progress)}%</span>
-            `;
-                        els.historyList.appendChild(div);
-                    });
-            }
-
-            if (history.length > 0) {
-                const recentLabel = document.createElement("p");
-                recentLabel.className = "history-group-label";
-                recentLabel.textContent = "Recent Downloads";
-                els.historyList.appendChild(recentLabel);
-
-                history.slice(0, 20).forEach((item) => {
-                    const div = document.createElement("div");
-                    div.className = "history-item";
-                    const date = new Date(item.timestamp).toLocaleDateString(
-                        "en-IN",
-                        {
-                            month: "short",
-                            day: "numeric",
-                            hour: "2-digit",
-                            minute: "2-digit",
-                        },
-                    );
-                    div.innerHTML = `
-            <div class="history-info">
-              <div class="history-title">${escapeHtml(item.title || item.videoId)}</div>
-              <div class="history-meta">${item.quality || "—"} • ${date}</div>
-            </div>
-            <span class="history-status ${item.status}">${item.status === "complete" ? "✓" : "✗"}</span>
-          `;
-                    els.historyList.appendChild(div);
-                });
-            }
+            renderHistory(historyResponse?.history || []);
         } catch {
             els.historyList.innerHTML =
                 '<p class="empty-history">Could not load history</p>';
         }
+    }
+
+    function renderHistory(history) {
+        if (!Array.isArray(history) || history.length === 0) {
+            els.historyList.innerHTML =
+                '<p class="empty-history">No downloads yet</p>';
+            return;
+        }
+
+        els.historyList.innerHTML = "";
+        const STATUS = YTQD_CONSTANTS.DOWNLOAD_STATUS;
+
+        history.slice(0, 30).forEach((item) => {
+            const status = item.status || STATUS.COMPLETED;
+            const isPreparing = status === STATUS.PREPARING;
+            const isDownloading = status === STATUS.DOWNLOADING;
+            const isInFlight = isPreparing || isDownloading;
+            const isRetryable = status === STATUS.FAILED || status === STATUS.CANCELLED;
+
+            const bytesReceived = Math.max(0, Number(item.bytesReceived || 0));
+            const totalBytes = Math.max(0, Number(item.totalBytes || 0));
+            let progress = Number(item.progress || 0);
+            if (totalBytes > 0) {
+                progress = (bytesReceived / totalBytes) * 100;
+            }
+            progress = Math.min(100, Math.max(0, progress));
+
+            const div = document.createElement("div");
+            div.className = `history-item${isInFlight ? " active-item" : ""}`;
+
+            let metaText = "";
+            if (isPreparing) {
+                metaText = `${item.quality || "—"} • Preparing on server...`;
+            } else if (isDownloading) {
+                const sizePart = totalBytes > 0
+                    ? `${formatFileSize(bytesReceived)} / ${formatFileSize(totalBytes)}`
+                    : `${formatFileSize(bytesReceived)} / Unknown`;
+                metaText = [
+                    item.quality || "—",
+                    sizePart,
+                    formatSpeed(item.speed || 0),
+                    `ETA ${formatEta(item.eta)}`,
+                ].join(" • ");
+            } else {
+                const date = new Date(item.updatedAt || item.createdAt || Date.now()).toLocaleDateString(
+                    undefined,
+                    {
+                        month: "short",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                    },
+                );
+                metaText = `${item.quality || "—"} • ${date}`;
+                if (status === STATUS.FAILED && item.error) {
+                    metaText += ` • ${item.error}`;
+                }
+            }
+
+            let statusLabel = "✓";
+            let statusClass = "complete";
+            if (isPreparing) {
+                statusLabel = "Preparing";
+                statusClass = "preparing";
+            } else if (isDownloading) {
+                statusLabel = `${Math.round(progress)}%`;
+                statusClass = "active";
+            } else if (status === STATUS.FAILED) {
+                statusLabel = "Failed";
+                statusClass = "failed";
+            } else if (status === STATUS.CANCELLED) {
+                statusLabel = "Cancelled";
+                statusClass = "cancelled";
+            }
+
+            const actionBtn = isInFlight
+                ? `<button class="history-action-btn history-cancel-btn" data-client-id="${escapeHtml(item.clientId || "")}" data-download-id="${item.chromeDownloadId ?? ""}" title="Cancel">Cancel</button>`
+                : isRetryable
+                  ? `<button class="history-action-btn history-retry-btn" data-client-id="${escapeHtml(item.clientId || "")}" title="Retry">Retry</button>`
+                  : "";
+
+            const progressBar = isInFlight
+                ? `<div class="history-progress${isPreparing ? " preparing" : ""}"><span style="width:${(isPreparing ? 100 : progress).toFixed(2)}%"></span></div>`
+                : "";
+
+            div.innerHTML = `
+              <div class="history-info">
+                <div class="history-title">${escapeHtml(item.title || item.videoId || "Video")}</div>
+                <div class="history-meta">${escapeHtml(metaText)}</div>
+                ${progressBar}
+              </div>
+              <div class="history-controls">
+                <span class="history-status ${statusClass}">${escapeHtml(statusLabel)}</span>
+                ${actionBtn}
+              </div>
+            `;
+            els.historyList.appendChild(div);
+        });
     }
 
     function formatFileSize(bytes) {
@@ -239,16 +286,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (min < 60) return `${min}m ${remSec}s`;
         const hr = Math.floor(min / 60);
         return `${hr}h ${min % 60}m`;
-    }
-
-    function sendMessage(action, data = {}) {
-        return new Promise((resolve, reject) => {
-            chrome.runtime.sendMessage({ action, data }, (response) => {
-                if (chrome.runtime.lastError)
-                    reject(new Error(chrome.runtime.lastError.message));
-                else resolve(response);
-            });
-        });
     }
 
     function escapeHtml(str) {

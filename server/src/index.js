@@ -9,12 +9,15 @@ const helmet = require('helmet');
 const logger = require('./utils/logger');
 const createCorsMiddleware = require('./middleware/cors');
 const createRateLimiter = require('./middleware/rateLimit');
+const apiKeyAuth = require('./middleware/auth');
 const errorHandler = require('./middleware/errorHandler');
 const videoRoutes = require('./routes/video.routes');
 const healthRoutes = require('./routes/health.routes');
 
 const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 3000;
+const trustProxyRaw = process.env.TRUST_PROXY;
+app.set('trust proxy', trustProxyRaw !== undefined ? (parseInt(trustProxyRaw, 10) || trustProxyRaw) : 1);
 
 // ── Security ──
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
@@ -35,7 +38,7 @@ app.use((req, res, next) => {
 });
 
 // ── Routes ──
-app.use('/api/video', videoRoutes);
+app.use('/api/video', apiKeyAuth, videoRoutes);
 app.use('/api/health', healthRoutes);
 
 // ── Root ──
@@ -46,8 +49,10 @@ app.get('/', (req, res) => {
     endpoints: {
       formats: 'GET /api/video/formats/:videoId',
       download: 'GET /api/video/download/:videoId',
+      downloadProbe: 'HEAD /api/video/download/:videoId',
       info: 'GET /api/video/info/:videoId',
       thumbnail: 'GET /api/video/thumbnail/:videoId',
+      filesize: 'GET /api/video/filesize/:videoId/:formatId',
       health: 'GET /api/health',
       ytdlpHealth: 'GET /api/health/ytdlp',
     },
@@ -62,23 +67,27 @@ app.use((req, res) => {
 // ── Error Handler ──
 app.use(errorHandler);
 
-// ── Start Server ──
-const server = app.listen(PORT, () => {
-  logger.info(`🚀 YT Quick Download server running on http://localhost:${PORT}`);
-  logger.info(`   Environment: ${process.env.NODE_ENV || 'development'}`);
-});
-
-// ── Graceful Shutdown ──
-function shutdown(signal) {
-  logger.info(`${signal} received. Shutting down gracefully...`);
-  server.close(() => {
-    logger.info('Server closed.');
-    process.exit(0);
+if (require.main === module) {
+  const server = app.listen(PORT, () => {
+    logger.info(`🚀 YT Quick Download server running on http://localhost:${PORT}`);
+    logger.info(`   Environment: ${process.env.NODE_ENV || 'development'}`);
+    if (process.env.NODE_ENV === 'production' && !process.env.API_KEY) {
+      logger.warn('⚠️  API_KEY is not set in production. Set API_KEY to prevent unauthorized public access.');
+    }
   });
-  setTimeout(() => { process.exit(1); }, 10000);
-}
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+  // ── Graceful Shutdown ──
+  function shutdown(signal) {
+    logger.info(`${signal} received. Shutting down gracefully...`);
+    server.close(() => {
+      logger.info('Server closed.');
+      process.exit(0);
+    });
+    setTimeout(() => { process.exit(1); }, 10000);
+  }
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
 
 module.exports = app;

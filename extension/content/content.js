@@ -37,6 +37,11 @@
         sendResponse({ ok: true });
         return false;
 
+      case YTQD_CONSTANTS.MSG.HISTORY_UPDATED:
+        YTQD_Injector.syncFromHistory(data?.history);
+        sendResponse({ ok: true });
+        return false;
+
       case YTQD_CONSTANTS.MSG.DOWNLOAD_COMPLETE:
         YTQD_Injector.updateDownloadProgress({ forceRefresh: true });
         YTQD_Injector.showToast(

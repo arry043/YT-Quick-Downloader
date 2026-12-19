@@ -17,13 +17,32 @@ const YTQD_Injector = (() => {
     let _downloadWidgetExpanded = false;
     let _progressPollTimer = null;
     let _progressPollInFlight = false;
+    let _injectRetryTimer = null;
+    let _injectRetryCount = 0;
+    const MAX_INJECT_RETRIES = 15;
+    let _settings = {
+        preferredQuality: "1080p",
+        preferredFormat: "mp4",
+        showToastNotifications: true,
+        autoSelectBestQuality: false,
+    };
     const PROGRESS_POLL_FAST_MS = 1000;
     const PROGRESS_POLL_IDLE_MS = 4000;
 
     // ── Helpers ──
 
-    function isDarkMode() {
-        return document.documentElement.hasAttribute("dark");
+    async function refreshSettings() {
+        try {
+            const resp = await YTQD_Messaging.sendToBackground(
+                YTQD_CONSTANTS.MSG.GET_SETTINGS,
+                {},
+            );
+            if (resp && resp.settings) {
+                _settings = { ..._settings, ...resp.settings };
+            }
+        } catch {
+            // Keep existing defaults if background is unavailable
+        }
     }
 
     function qs(selectors) {
@@ -133,10 +152,13 @@ const YTQD_Injector = (() => {
             qs(YTQD_CONSTANTS.SELECTORS.ACTIONS_FALLBACK_2);
 
         if (!actionsContainer) {
-            // Retry after a short delay — DOM may not be ready
-            setTimeout(injectButton, 1000);
+            if (_injectRetryCount < MAX_INJECT_RETRIES) {
+                _injectRetryCount += 1;
+                _injectRetryTimer = setTimeout(injectButton, 1000);
+            }
             return;
         }
+        _injectRetryCount = 0;
 
         const likeBtn = qs(YTQD_CONSTANTS.SELECTORS.LIKE_BUTTON);
         if (likeBtn && actionsContainer.contains(likeBtn)) {
@@ -189,6 +211,7 @@ const YTQD_Injector = (() => {
         setButtonLoading(btn, true);
 
         try {
+            await refreshSettings();
             const response = await YTQD_Messaging.sendToBackground(
                 YTQD_CONSTANTS.MSG.FETCH_FORMATS,
                 { videoId: _currentVideoId },
@@ -322,6 +345,12 @@ const YTQD_Injector = (() => {
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
 
+        // Highlight preferred quality/format
+        const preferredItem = findPreferredFormatElement(overlay, data.formats || []);
+        if (preferredItem) {
+            preferredItem.classList.add("ytqd-preferred");
+        }
+
         // Trigger animation
         requestAnimationFrame(() => {
             overlay.classList.add("ytqd-modal-visible");
@@ -329,6 +358,15 @@ const YTQD_Injector = (() => {
 
         _modalVisible = true;
         bindGlobalFormatHandlerOnce();
+
+        if (_settings.autoSelectBestQuality && data.formats && data.formats.length > 0) {
+            const targetItem = preferredItem || overlay.querySelector(".ytqd-format-item");
+            const targetFormatId = targetItem?.getAttribute("data-format-id");
+            const targetFormat = targetFormatId ? _formatById.get(String(targetFormatId)) : null;
+            if (targetItem && targetFormat) {
+                handleFormatSelect(targetFormat, targetItem);
+            }
+        }
 
         // Lazy load the exact resolved filesizes for formats that need them
         if (data.formats) {
@@ -340,11 +378,31 @@ const YTQD_Injector = (() => {
         }
     }
 
+    function findPreferredFormatElement(root, formats) {
+        if (!root || !Array.isArray(formats) || formats.length === 0) return null;
+        const prefQ = (_settings.preferredQuality || "").toLowerCase();
+        const prefFmt = (_settings.preferredFormat || "").toLowerCase();
+
+        const normalizedPrefQ = prefQ === "2160p" ? "4k (2160p)" : prefQ;
+        let match = formats.find(
+            (f) =>
+                String(f.quality || "").toLowerCase() === normalizedPrefQ &&
+                (!prefFmt || String(f.ext || "").toLowerCase() === prefFmt),
+        );
+        if (!match && normalizedPrefQ) {
+            match = formats.find(
+                (f) => String(f.quality || "").toLowerCase() === normalizedPrefQ,
+            );
+        }
+        if (!match) return null;
+        return root.querySelector(`.ytqd-format-item[data-format-id="${CSS.escape(String(match.formatId))}"]`);
+    }
+
     function bindGlobalFormatHandlerOnce() {
         if (_globalFormatHandlerBound) return;
         _globalFormatHandlerBound = true;
 
-        const delegatedHandler = (e) => {
+        const selectFromEvent = (e) => {
             if (!_modalVisible) return;
             const row =
                 e.target && e.target.closest
@@ -361,8 +419,12 @@ const YTQD_Injector = (() => {
             handleFormatSelect(format, row);
         };
 
-        document.addEventListener("click", delegatedHandler, true);
-        document.addEventListener("pointerup", delegatedHandler, true);
+        document.addEventListener("click", selectFromEvent, true);
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+                selectFromEvent(e);
+            }
+        }, true);
     }
 
     function createFormatItem(format) {
@@ -407,17 +469,6 @@ const YTQD_Injector = (() => {
         </div>
       </div>
     `;
-
-        const trigger = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            handleFormatSelect(format, item);
-        };
-
-        item.addEventListener("click", trigger, true);
-        item.addEventListener("keydown", (e) => {
-            if (e.key === "Enter" || e.key === " ") trigger(e);
-        });
 
         return item;
     }
@@ -473,10 +524,34 @@ const YTQD_Injector = (() => {
 
         showToast("Preparing download... please wait", "info");
 
+        const clientId = YTQD_CONSTANTS.generateClientId();
+        updateDownloadProgress({
+            download: {
+                clientId,
+                downloadId: clientId,
+                chromeDownloadId: null,
+                videoId: _currentVideoId,
+                formatId: format.formatId,
+                title: _currentVideoTitle || "video",
+                quality: format.quality,
+                type: format.type,
+                format: format.ext,
+                progress: 5,
+                bytesReceived: 0,
+                totalBytes: 0,
+                speedBps: 0,
+                etaSeconds: null,
+                state: "in_progress",
+                status: YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING,
+                startTime: Date.now(),
+            },
+        });
+
         try {
             const startPromise = YTQD_Messaging.sendToBackground(
                 YTQD_CONSTANTS.MSG.START_DOWNLOAD,
                 {
+                    clientId,
                     videoId: _currentVideoId,
                     formatId: format.formatId,
                     quality: format.quality,
@@ -548,6 +623,9 @@ const YTQD_Injector = (() => {
     // ── Toast Notifications ──
 
     function showToast(message, type = "info") {
+        if (_settings.showToastNotifications === false && type !== "error") {
+            return;
+        }
         let container = document.getElementById(YTQD_CONSTANTS.DOM.TOAST_ID);
         if (!container) {
             container = document.createElement("div");
@@ -574,6 +652,7 @@ const YTQD_Injector = (() => {
     // ── Floating Download Progress Widget ──
 
     function initDownloadProgress() {
+        refreshSettings();
         ensureDownloadWidget();
         refreshActiveDownloads().finally(() => {
             if (
@@ -662,6 +741,23 @@ const YTQD_Injector = (() => {
             setDownloadWidgetExpanded(false);
         });
 
+        const listEl = newRoot.querySelector(".ytqd-download-list");
+        listEl.addEventListener("click", (e) => {
+            const cancelBtn = e.target.closest(".ytqd-download-cancel");
+            if (!cancelBtn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const cid = cancelBtn.getAttribute("data-client-id") || "";
+            const didRaw = cancelBtn.getAttribute("data-download-id");
+            const did = didRaw && /^\d+$/.test(didRaw) ? Number(didRaw) : null;
+            YTQD_Messaging.sendToBackground(YTQD_CONSTANTS.MSG.CANCEL_DOWNLOAD, {
+                clientId: cid,
+                chromeDownloadId: did,
+            }).catch((err) => {
+                console.warn("[YTQD] Failed to cancel download:", err.message);
+            });
+        });
+
         _downloadWidget = {
             root: newRoot,
             fab,
@@ -670,7 +766,7 @@ const YTQD_Injector = (() => {
             count: newRoot.querySelector(".ytqd-download-count"),
             panel: newRoot.querySelector(".ytqd-download-panel"),
             subtitle: newRoot.querySelector(".ytqd-download-panel-subtitle"),
-            list: newRoot.querySelector(".ytqd-download-list"),
+            list: listEl,
         };
 
         return _downloadWidget;
@@ -786,7 +882,7 @@ const YTQD_Injector = (() => {
     function normalizeDownload(raw) {
         if (!raw) return null;
 
-        const downloadId = String(raw.downloadId ?? raw.id ?? "");
+        const downloadId = String(raw.clientId || raw.downloadId || raw.id || "");
         if (!downloadId) return null;
 
         const bytesReceived = Math.max(0, toNumber(raw.bytesReceived, 0));
@@ -800,21 +896,29 @@ const YTQD_Injector = (() => {
         progress = Math.min(100, Math.max(0, progress));
 
         return {
+            clientId: raw.clientId || downloadId,
             downloadId,
+            chromeDownloadId:
+                typeof raw.chromeDownloadId === "number"
+                    ? raw.chromeDownloadId
+                    : /^\d+$/.test(String(raw.downloadId))
+                      ? Number(raw.downloadId)
+                      : null,
             title: raw.title || raw.filename || "Video",
             quality: raw.quality || "—",
             type: raw.type || "video",
-            format: raw.format || "",
+            format: raw.format || raw.ext || "",
             filename: raw.filename || "",
             bytesReceived,
             totalBytes,
             progress,
-            speedBps: Math.max(0, toNumber(raw.speedBps, 0)),
-            etaSeconds: Number.isFinite(Number(raw.etaSeconds))
-                ? Number(raw.etaSeconds)
+            speedBps: Math.max(0, toNumber(raw.speedBps ?? raw.speed, 0)),
+            etaSeconds: Number.isFinite(Number(raw.etaSeconds ?? raw.eta))
+                ? Number(raw.etaSeconds ?? raw.eta)
                 : null,
             state: raw.state || "in_progress",
-            startTime: toNumber(raw.startTime, Date.now()),
+            status: raw.status || "",
+            startTime: toNumber(raw.startTime ?? raw.createdAt, Date.now()),
         };
     }
 
@@ -931,11 +1035,12 @@ const YTQD_Injector = (() => {
             0,
         );
         const activeCount = downloads.filter(
-            (d) => !d.downloadId.toString().startsWith("pending"),
+            (d) =>
+                d.status !== YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING &&
+                !d.downloadId.toString().startsWith("pending") &&
+                d.chromeDownloadId !== null,
         ).length;
-        const pendingCount = downloads.filter((d) =>
-            d.downloadId.toString().startsWith("pending"),
-        ).length;
+        const pendingCount = downloads.length - activeCount;
 
         let subtitleText = "";
         if (pendingCount > 0 && activeCount === 0) {
@@ -947,7 +1052,10 @@ const YTQD_Injector = (() => {
 
         widget.list.innerHTML = downloads
             .map((d) => {
-                const isPending = d.downloadId.toString().startsWith("pending");
+                const isPending =
+                    d.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING ||
+                    d.downloadId.toString().startsWith("pending") ||
+                    d.chromeDownloadId === null;
                 const sizeText = isPending
                     ? "Processing on server..."
                     : d.totalBytes > 0
@@ -966,7 +1074,10 @@ const YTQD_Injector = (() => {
         <div class="ytqd-download-row">
           <div class="ytqd-download-row-top">
             <span class="ytqd-download-row-title">${escapeHtml(d.title)}</span>
-            <span class="ytqd-download-row-percent">${isPending ? "Preparing" : Math.round(d.progress) + "%"}</span>
+            <div class="ytqd-download-row-actions">
+              <span class="ytqd-download-row-percent">${isPending ? "Preparing" : Math.round(d.progress) + "%"}</span>
+              <button class="ytqd-download-cancel" type="button" data-client-id="${escapeHtml(d.clientId)}" data-download-id="${d.chromeDownloadId ?? ""}" title="Cancel download">&times;</button>
+            </div>
           </div>
           <div class="ytqd-download-row-meta">
             <span>${escapeHtml(d.quality)}</span>
@@ -1012,12 +1123,17 @@ const YTQD_Injector = (() => {
     // ── Public API ──
 
     function onVideoDetected(videoId) {
+        if (_injectRetryTimer) {
+            clearTimeout(_injectRetryTimer);
+            _injectRetryTimer = null;
+        }
+        _injectRetryCount = 0;
         removeButton();
         removeModal();
         _currentVideoId = videoId;
         if (videoId) {
             // Delay to let YouTube finish rendering the action bar
-            setTimeout(injectButton, 800);
+            _injectRetryTimer = setTimeout(injectButton, 800);
             startObserver();
         }
     }
@@ -1029,6 +1145,25 @@ const YTQD_Injector = (() => {
         }
     }
 
+    function syncFromHistory(history) {
+        if (!Array.isArray(history)) return;
+        const inFlight = history
+            .filter(
+                (h) =>
+                    h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.PREPARING ||
+                    h.status === YTQD_CONSTANTS.DOWNLOAD_STATUS.DOWNLOADING,
+            )
+            .map((h) => ({
+                ...h,
+                downloadId: h.clientId,
+                speedBps: h.speed || 0,
+                etaSeconds: h.eta ?? null,
+                state: "in_progress",
+                startTime: h.createdAt,
+            }));
+        replaceActiveDownloads(inFlight);
+    }
+
     return {
         onVideoDetected,
         closeModal,
@@ -1036,6 +1171,7 @@ const YTQD_Injector = (() => {
         openModalForCurrentVideo,
         initDownloadProgress,
         updateDownloadProgress,
+        syncFromHistory,
     };
 })();
 

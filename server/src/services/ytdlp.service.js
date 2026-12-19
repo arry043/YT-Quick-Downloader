@@ -56,6 +56,7 @@ function runYtdlp(args) {
         if (knownError) {
           const err = new Error(knownError.message);
           err.statusCode = knownError.statusCode;
+          err.expose = true;
           reject(err);
         } else {
           reject(new Error(`yt-dlp error: ${errorMsg.slice(0, 300)}`));
@@ -111,12 +112,16 @@ async function getFormats(videoId) {
   const rawJson = await runYtdlp([
     '-J',                       // Output JSON
     '--no-playlist',            // Single video only
-    '--no-check-certificates',
     '--no-warnings',
     url,
   ]);
 
-  const info = JSON.parse(rawJson);
+  let info;
+  try {
+    info = JSON.parse(rawJson);
+  } catch (parseErr) {
+    throw new Error(`Failed to parse yt-dlp metadata JSON: ${parseErr.message}`);
+  }
   const result = parseFormats(info);
 
   // Cache the parsed result and the raw info
@@ -185,7 +190,12 @@ function parseFormats(info) {
       });
     } else if (hasAudio && !hasVideo) {
       const abr = fmt.abr || fmt.tbr || 0;
-      const qualityLabel = abr >= 256 ? '320kbps' : '128kbps';
+      const roundedAbr = Math.round(abr);
+      const qualityLabel = abr >= 256 ? '320kbps'
+        : abr >= 160 ? '192kbps'
+        : abr >= 96 ? '128kbps'
+        : roundedAbr > 0 ? `${roundedAbr}kbps`
+        : '128kbps';
       const key = `audio-${qualityLabel}`;
       if (seenQualities.has(key)) continue;
       seenQualities.add(key);
@@ -240,10 +250,14 @@ async function getInfo(videoId) {
     '-J',
     '--no-playlist',
     '--skip-download',
-    '--no-check-certificates',
     url,
   ]);
-  const info = JSON.parse(rawJson);
+  let info;
+  try {
+    info = JSON.parse(rawJson);
+  } catch (parseErr) {
+    throw new Error(`Failed to parse yt-dlp info JSON: ${parseErr.message}`);
+  }
   return {
     title: info.title,
     thumbnail: info.thumbnail,
@@ -379,4 +393,4 @@ async function getFormatFilesize(videoId, formatId) {
   return totalSize > 0 ? totalSize : null;
 }
 
-module.exports = { getFormats, getInfo, getYtdlpPath, getFormatFilesize };
+module.exports = { getFormats, getInfo, getYtdlpPath, getFormatFilesize, parseFormats, detectKnownError };

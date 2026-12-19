@@ -113,11 +113,14 @@ async function getThumbnail(req, res, next) {
 async function getFilesize(req, res, next) {
   try {
     const { videoId } = req;
-    const { formatId } = req.params;
-    logger.info(`Fetching exact resolved filesize: videoId=${videoId}, formatId=${formatId}`);
+    const safeFormatId = sanitizeFormatId(String(req.params.formatId || ''));
+    if (!safeFormatId) {
+      return res.status(400).json({ error: 'Invalid formatId parameter.' });
+    }
+    logger.info(`Fetching exact resolved filesize: videoId=${videoId}, formatId=${safeFormatId}`);
 
-    const filesize = await ytdlpService.getFormatFilesize(videoId, formatId);
-    res.json({ videoId, formatId, filesize });
+    const filesize = await ytdlpService.getFormatFilesize(videoId, safeFormatId);
+    res.json({ videoId, formatId: safeFormatId, filesize });
   } catch (err) {
     next(err);
   }

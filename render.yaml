@@ -1,0 +1,34 @@
+services:
+    - type: web
+      name: yt-quick-download-api
+      env: docker
+      plan: free
+      rootDir: server
+      dockerfilePath: ./Dockerfile
+      dockerContext: .
+      healthCheckPath: /api/health
+      envVars:
+          - key: PORT
+            value: 10000
+          - key: NODE_ENV
+            value: production
+          - key: TRUST_PROXY
+            value: "1"
+          - key: RATE_LIMIT_WINDOW_MS
+            value: "60000"
+          - key: RATE_LIMIT_MAX
+            value: "30"
+          - key: DOWNLOAD_RATE_LIMIT_MAX
+            value: "10"
+          - key: MAX_CONCURRENT_DOWNLOADS
+            value: "3"
+          - key: DOWNLOAD_TIMEOUT_MS
+            value: "600000"
+          - key: MAX_DOWNLOAD_FILESIZE
+            value: "2G"
+          - key: LOG_LEVEL
+            value: info
+          - key: ALLOWED_ORIGINS
+            value: "chrome-extension://YOUR_EXTENSION_ID,https://www.youtube.com"
+          - key: API_KEY
+            sync: false

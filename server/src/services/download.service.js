@@ -15,10 +15,38 @@ const os = require('os');
 const crypto = require('crypto');
 const logger = require('../utils/logger');
 const { sanitizeFilename } = require('../utils/sanitize');
-const { QUALITY_MAP, AUDIO_QUALITY_MAP } = require('../utils/constants');
+const {
+  QUALITY_MAP,
+  AUDIO_QUALITY_MAP,
+  MAX_CONCURRENT_DOWNLOADS,
+  DOWNLOAD_TIMEOUT_MS,
+  MAX_DOWNLOAD_FILESIZE,
+} = require('../utils/constants');
+
+let activeDownloadCount = 0;
 
 function getYtdlpPath() {
   return process.env.YTDLP_PATH || 'yt-dlp';
+}
+
+function getFfmpegPath() {
+  return process.env.FFMPEG_PATH || '';
+}
+
+function getDownloadBaseDir() {
+  const configured = (process.env.DOWNLOAD_DIR || '').trim();
+  if (!configured) return os.tmpdir();
+  return path.resolve(configured);
+}
+
+function getMaxConcurrentDownloads() {
+  const parsed = parseInt(process.env.MAX_CONCURRENT_DOWNLOADS, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : MAX_CONCURRENT_DOWNLOADS;
+}
+
+function getDownloadTimeoutMs() {
+  const parsed = parseInt(process.env.DOWNLOAD_TIMEOUT_MS, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DOWNLOAD_TIMEOUT_MS;
 }
 
 /**
@@ -26,7 +54,7 @@ function getYtdlpPath() {
  */
 function createTempDir() {
   const id = crypto.randomBytes(8).toString('hex');
-  const dir = path.join(os.tmpdir(), `ytqd-${id}`);
+  const dir = path.join(getDownloadBaseDir(), `ytqd-${id}`);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -47,6 +75,23 @@ function cleanupTempDir(dir) {
  * Stream a video/audio download to the HTTP response.
  */
 async function streamDownload(videoId, options, res, videoInfo = {}) {
+  const maxConcurrent = getMaxConcurrentDownloads();
+  if (activeDownloadCount >= maxConcurrent) {
+    const err = new Error('Server download capacity reached. Please try again shortly.');
+    err.statusCode = 429;
+    err.expose = true;
+    throw err;
+  }
+
+  activeDownloadCount += 1;
+  let slotReleased = false;
+  const releaseSlot = () => {
+    if (!slotReleased) {
+      slotReleased = true;
+      activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+    }
+  };
+
   const { formatId, type, quality } = options;
   const url = `https://www.youtube.com/watch?v=${videoId}`;
   const title = sanitizeFilename(videoInfo.title || 'video');
@@ -54,14 +99,20 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
 
   // The output template — yt-dlp will determine the final extension
   const outputTemplate = path.join(tempDir, 'output.%(ext)s');
+  const maxFilesize = (process.env.MAX_DOWNLOAD_FILESIZE || MAX_DOWNLOAD_FILESIZE).trim();
 
   const args = [
     '--no-playlist',
-    '--no-check-certificates',
     '--no-warnings',
     '--newline',
+    '--max-filesize', maxFilesize,
     '-o', outputTemplate,
   ];
+
+  const ffmpegPath = getFfmpegPath();
+  if (ffmpegPath) {
+    args.push('--ffmpeg-location', ffmpegPath);
+  }
 
   let expectedExt;
   let contentType;
@@ -96,12 +147,46 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
 
   try {
     // Step 1: Run yt-dlp to download to temp file
+    const timeoutMs = getDownloadTimeoutMs();
     await new Promise((resolve, reject) => {
       const proc = spawn(ytdlpPath, args, {
         env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
       });
 
       let stderrOutput = '';
+      let settled = false;
+      let killTimer = null;
+
+      const terminateProc = (reason) => {
+        if (!proc.killed) {
+          proc.kill('SIGTERM');
+          killTimer = setTimeout(() => {
+            if (!proc.killed) proc.kill('SIGKILL');
+          }, 5000);
+        }
+        if (!settled) {
+          settled = true;
+          reject(reason);
+        }
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        terminateProc(new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          logger.debug(`Client disconnected during download for ${videoId}, terminating yt-dlp`);
+          terminateProc(new Error('Client disconnected during download'));
+        }
+      };
+      res.on('close', onClientClose);
+
+      const cleanupListeners = () => {
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+        res.removeListener('close', onClientClose);
+      };
 
       proc.stderr.on('data', (chunk) => {
         const line = chunk.toString().trim();
@@ -115,6 +200,9 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
       });
 
       proc.on('error', (err) => {
+        cleanupListeners();
+        if (settled) return;
+        settled = true;
         if (err.code === 'ENOENT') {
           reject(new Error('yt-dlp not found. Install with: pip install yt-dlp'));
         } else {
@@ -123,22 +211,15 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
       });
 
       proc.on('close', (code) => {
+        cleanupListeners();
+        if (settled) return;
+        settled = true;
         if (code === 0) {
           resolve();
         } else {
           reject(new Error(stderrOutput.slice(0, 500) || `yt-dlp exited with code ${code}`));
         }
       });
-
-      // If client disconnects during download, kill yt-dlp
-      // We comment this out because browsers like Chrome probe download URLs by closing early,
-      // which was killing the download process before it could even start streaming.
-      // res.on('close', () => {
-      //   if (!proc.killed) {
-      //     proc.kill('SIGTERM');
-      //     logger.debug(`Client disconnected during download, killed yt-dlp`);
-      //   }
-      // });
     });
 
     // Step 2: Find the downloaded file in temp dir
@@ -174,11 +255,13 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
 
     readStream.on('end', () => {
       logger.info(`Download complete for video ${videoId}`);
+      releaseSlot();
       cleanupTempDir(tempDir);
     });
 
     readStream.on('error', (err) => {
       logger.error(`File stream error: ${err.message}`);
+      releaseSlot();
       cleanupTempDir(tempDir);
       if (!res.headersSent) {
         res.status(500).json({ error: 'Failed to stream file.' });
@@ -190,11 +273,13 @@ async function streamDownload(videoId, options, res, videoInfo = {}) {
     // Cleanup on client disconnect
     res.on('close', () => {
       readStream.destroy();
+      releaseSlot();
       // Delay cleanup to avoid deleting while stream finalizes
       setTimeout(() => cleanupTempDir(tempDir), 2000);
     });
 
   } catch (err) {
+    releaseSlot();
     cleanupTempDir(tempDir);
     throw err;
   }

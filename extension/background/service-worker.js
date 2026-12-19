@@ -2,53 +2,143 @@
  * YT Quick Download — Background Service Worker (Manifest V3)
  */
 
-/* global chrome */
+/* global chrome, importScripts, YTQD_CONSTANTS, YTQD_Storage */
 
-const API_BASE = 'http://localhost:3000/api';
-const MSG = {
-  FETCH_FORMATS:     'FETCH_FORMATS',
-  START_DOWNLOAD:    'START_DOWNLOAD',
-  DOWNLOAD_PROGRESS: 'DOWNLOAD_PROGRESS',
-  DOWNLOAD_COMPLETE: 'DOWNLOAD_COMPLETE',
-  DOWNLOAD_ERROR:    'DOWNLOAD_ERROR',
-  GET_ACTIVE_DOWNLOADS: 'GET_ACTIVE_DOWNLOADS',
-  GET_HISTORY:       'GET_HISTORY',
-  CLEAR_HISTORY:     'CLEAR_HISTORY',
-  GET_SETTINGS:      'GET_SETTINGS',
-  UPDATE_SETTINGS:   'UPDATE_SETTINGS',
-  GET_CURRENT_VIDEO: 'GET_CURRENT_VIDEO',
-  OPEN_MODAL:        'OPEN_MODAL',
-  FETCH_FILESIZE:    'FETCH_FILESIZE',
-};
+importScripts('../utils/constants.js', '../utils/storage.js');
 
-// ── Helpers ──
+const MSG = YTQD_CONSTANTS.MSG;
+const STATUS = YTQD_CONSTANTS.DOWNLOAD_STATUS;
+const CACHE_TTL = YTQD_CONSTANTS.FORMAT_CACHE_TTL;
+const PENDING_DOWNLOAD_TTL = 2 * 60 * 1000;
+const SESSION_PENDING_KEY = 'ytqd_pending_downloads';
 
-async function getSettings() {
-  return new Promise((resolve) => {
-    chrome.storage.local.get('ytqd_settings', (result) => {
-      resolve({
-        preferredQuality: '1080p',
-        preferredFormat: 'mp4',
-        backendUrl: API_BASE,
-        showToastNotifications: true,
-        ...(result.ytqd_settings || {}),
-      });
+// Ephemeral caches (pending downloads are mirrored to chrome.storage.session)
+const formatCache = new Map();
+const pendingDownloadByUrl = new Map();
+const progressSamplesByDownloadId = new Map();
+const cancelledClientIds = new Set();
+
+// ── Session-backed Pending Download Helpers ──
+
+async function loadPendingMap() {
+  if (chrome.storage?.session) {
+    try {
+      const result = await chrome.storage.session.get(SESSION_PENDING_KEY);
+      const stored = result?.[SESSION_PENDING_KEY];
+      if (stored && typeof stored === 'object') {
+        pendingDownloadByUrl.clear();
+        for (const [k, v] of Object.entries(stored)) {
+          pendingDownloadByUrl.set(k, v);
+        }
+      }
+    } catch (err) {
+      console.warn('[YTQD] Failed to read chrome.storage.session:', err.message);
+    }
+  }
+  return pendingDownloadByUrl;
+}
+
+async function savePendingMap() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({
+      [SESSION_PENDING_KEY]: Object.fromEntries(pendingDownloadByUrl.entries()),
+    });
+  } catch (err) {
+    console.warn('[YTQD] Failed to write chrome.storage.session:', err.message);
+  }
+}
+
+async function setPendingDownload(url, info) {
+  await loadPendingMap();
+  pendingDownloadByUrl.set(url, info);
+  await savePendingMap();
+}
+
+async function deletePendingDownload(url) {
+  await loadPendingMap();
+  if (pendingDownloadByUrl.delete(url)) {
+    await savePendingMap();
+  }
+}
+
+async function deletePendingByClientId(clientId) {
+  if (!clientId) return null;
+  await loadPendingMap();
+  let removed = null;
+  for (const [url, info] of pendingDownloadByUrl.entries()) {
+    if (info?.clientId === clientId) {
+      removed = info;
+      pendingDownloadByUrl.delete(url);
+    }
+  }
+  if (removed) {
+    await savePendingMap();
+  }
+  return removed;
+}
+
+async function pruneStalePendingDownloads() {
+  await loadPendingMap();
+  const now = Date.now();
+  let changed = false;
+  for (const [url, info] of pendingDownloadByUrl.entries()) {
+    if (!info?.createdAt || now - info.createdAt > PENDING_DOWNLOAD_TTL) {
+      pendingDownloadByUrl.delete(url);
+      changed = true;
+    }
+  }
+  if (changed) {
+    await savePendingMap();
+  }
+}
+
+// ── Broadcast Helpers ──
+
+function sendMessageToTab(tabId, action, data) {
+  if (!tabId) return;
+  chrome.tabs.sendMessage(tabId, { action, data }, () => {
+    void chrome.runtime.lastError;
+  });
+}
+
+function broadcastHistoryUpdated(history) {
+  // Notify extension pages (e.g., popup)
+  chrome.runtime.sendMessage({ action: MSG.HISTORY_UPDATED, data: { history } }, () => {
+    void chrome.runtime.lastError;
+  });
+
+  // Notify YouTube tabs so floating widget stays in sync
+  chrome.tabs.query({ url: ['*://*.youtube.com/*'] }, (tabs) => {
+    if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+    tabs.forEach((tab) => {
+      if (tab?.id) {
+        sendMessageToTab(tab.id, MSG.HISTORY_UPDATED, { history });
+      }
     });
   });
 }
 
-async function getApiBase() {
-  const settings = await getSettings();
-  return settings.backendUrl || API_BASE;
+// ── API Helpers ──
+
+async function getApiConfig() {
+  const settings = await YTQD_Storage.getSettings();
+  return {
+    base: (settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL).replace(/\/+$/, ''),
+    apiKey: (settings.apiKey || '').trim(),
+  };
 }
 
 async function apiRequest(path, options = {}) {
-  const base = await getApiBase();
+  const { base, apiKey } = await getApiConfig();
   const url = `${base}${path}`;
-  const response = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { 'x-api-key': apiKey } : {}),
+    ...(options.headers || {}),
+  };
+
+  const response = await fetch(url, { ...options, headers });
   if (!response.ok) {
     const err = await response.json().catch(() => ({ error: response.statusText }));
     throw new Error(err.error || `API error: ${response.status}`);
@@ -56,56 +146,7 @@ async function apiRequest(path, options = {}) {
   return response.json();
 }
 
-// ── Storage helpers ──
-
-function storageGet(keys) {
-  return new Promise((resolve) => chrome.storage.local.get(keys, resolve));
-}
-
-function storageSet(items) {
-  return new Promise((resolve) => chrome.storage.local.set(items, resolve));
-}
-
-async function getHistory() {
-  const { ytqd_history } = await storageGet('ytqd_history');
-  return ytqd_history || [];
-}
-
-async function addToHistory(entry) {
-  const history = await getHistory();
-  history.unshift({
-    ...entry,
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    timestamp: Date.now(),
-  });
-  if (history.length > 100) history.length = 100;
-  await storageSet({ ytqd_history: history });
-}
-
-async function addActiveDownload(downloadId, info) {
-  const { ytqd_active } = await storageGet('ytqd_active');
-  const active = ytqd_active || {};
-  active[downloadId] = {
-    ...info,
-    downloadId,
-    startTime: Date.now(),
-    progress: 0,
-    bytesReceived: 0,
-    totalBytes: 0,
-    speedBps: 0,
-    etaSeconds: null,
-    state: 'in_progress',
-  };
-  await storageSet({ ytqd_active: active });
-}
-
-async function removeActiveDownload(downloadId) {
-  const { ytqd_active } = await storageGet('ytqd_active');
-  const active = ytqd_active || {};
-  delete active[downloadId];
-  await storageSet({ ytqd_active: active });
-  progressSamplesByDownloadId.delete(Number(downloadId));
-}
+// ── Download Stat Helpers ──
 
 function extractBaseName(filename) {
   if (!filename) return '';
@@ -126,11 +167,12 @@ function downloadsSearch(query) {
   });
 }
 
-function sendMessageToTab(tabId, action, data) {
-  if (!tabId) return;
-  chrome.tabs.sendMessage(tabId, { action, data }, () => {
-    // Ignore delivery errors (tab might be gone or no content script on page).
-    void chrome.runtime.lastError;
+function downloadsCancel(downloadId) {
+  return new Promise((resolve) => {
+    chrome.downloads.cancel(downloadId, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
   });
 }
 
@@ -171,11 +213,14 @@ function buildDownloadProgress(downloadId, info, item) {
   const filename = extractBaseName(item?.filename) || info?.filename || '';
 
   return {
+    clientId: info?.clientId || '',
     downloadId,
+    chromeDownloadId: downloadId,
     videoId: info?.videoId || '',
+    formatId: info?.formatId || '',
     title: info?.title || filename || 'Video',
     quality: info?.quality || '—',
-    format: info?.format || '',
+    format: info?.format || info?.ext || '',
     type: info?.type || 'video',
     tabId: info?.tabId || null,
     filename,
@@ -185,7 +230,7 @@ function buildDownloadProgress(downloadId, info, item) {
     speedBps,
     etaSeconds,
     state,
-    startTime: info?.startTime || Date.now(),
+    startTime: info?.startTime || info?.createdAt || Date.now(),
   };
 }
 
@@ -216,28 +261,24 @@ function urlsMatch(urlStr1, urlStr2) {
   try {
     const u1 = new URL(urlStr1);
     const u2 = new URL(urlStr2);
-    
-    // Compare pathname (normalize by ignoring leading/trailing slashes and lowercasing)
+
     const p1 = u1.pathname.replace(/^\/|\/$/g, '').toLowerCase();
     const p2 = u2.pathname.replace(/^\/|\/$/g, '').toLowerCase();
     if (p1 !== p2) {
-      // If full pathname doesn't match, check if both are video downloads and have the same videoId
       const isDl1 = p1.includes('video/download');
       const isDl2 = p2.includes('video/download');
       if (!isDl1 || !isDl2) return false;
     }
 
-    // Compare videoId from pathname
     const parts1 = u1.pathname.split('/').filter(Boolean);
     const parts2 = u2.pathname.split('/').filter(Boolean);
     const vid1 = parts1[parts1.length - 1];
     const vid2 = parts2[parts2.length - 1];
     if (vid1 !== vid2) return false;
 
-    // Compare formatId and type search parameters
     if (u1.searchParams.get('formatId') !== u2.searchParams.get('formatId')) return false;
     if (u1.searchParams.get('type') !== u2.searchParams.get('type')) return false;
-    
+
     return true;
   } catch {
     return false;
@@ -247,14 +288,17 @@ function urlsMatch(urlStr1, urlStr2) {
 function findPendingVideoMatch(item) {
   if (!item) return null;
 
-  // 1. Try highly robust URL structural matching
   for (const [key, info] of pendingDownloadByUrl.entries()) {
-    if (urlsMatch(item.url, key) || urlsMatch(item.finalUrl, key) || urlsMatch(item.url, info.downloadUrl) || urlsMatch(item.finalUrl, info.downloadUrl)) {
+    if (
+      urlsMatch(item.url, key)
+      || urlsMatch(item.finalUrl, key)
+      || urlsMatch(item.url, info.downloadUrl)
+      || urlsMatch(item.finalUrl, info.downloadUrl)
+    ) {
       return { key, info };
     }
   }
 
-  // 2. Fallback to direct string matching
   if (item.url && pendingDownloadByUrl.has(item.url)) {
     return { key: item.url, info: pendingDownloadByUrl.get(item.url) };
   }
@@ -263,7 +307,6 @@ function findPendingVideoMatch(item) {
     return { key: item.finalUrl, info: pendingDownloadByUrl.get(item.finalUrl) };
   }
 
-  // 3. Fallback to fingerprint comparison
   const fingerprints = [
     extractDownloadFingerprint(item.url),
     extractDownloadFingerprint(item.finalUrl),
@@ -277,7 +320,6 @@ function findPendingVideoMatch(item) {
     }
   }
 
-  // 4. Fallback to single pending item if it looks like a backend download
   const values = [...pendingDownloadByUrl.entries()];
   const looksLikeBackendDownload =
     String(item.url || '').includes('/video/download/')
@@ -292,8 +334,9 @@ function findPendingVideoMatch(item) {
 }
 
 async function handleGetActiveDownloads() {
-  const { ytqd_active } = await storageGet('ytqd_active');
-  const active = ytqd_active || {};
+  await pruneStalePendingDownloads();
+
+  const active = await YTQD_Storage.getActiveDownloads();
   const ids = Object.keys(active).map((id) => Number(id)).filter((id) => Number.isFinite(id));
 
   let liveDownloads = [];
@@ -310,8 +353,11 @@ async function handleGetActiveDownloads() {
   const pending = [...pendingDownloadByUrl.values()]
     .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
     .map((info, index) => ({
+      clientId: info.clientId || '',
       downloadId: info.downloadId || `pending-${info.createdAt || Date.now()}-${index}`,
+      chromeDownloadId: null,
       videoId: info.videoId || '',
+      formatId: info.formatId || '',
       title: info.title || 'Preparing video...',
       quality: info.quality || 'video',
       format: info.format || '',
@@ -320,7 +366,7 @@ async function handleGetActiveDownloads() {
       filename: '',
       bytesReceived: 0,
       totalBytes: 0,
-      progress: info.progress !== undefined ? info.progress : 0,
+      progress: info.progress !== undefined ? info.progress : 5,
       speedBps: 0,
       etaSeconds: null,
       state: 'in_progress',
@@ -330,17 +376,10 @@ async function handleGetActiveDownloads() {
   return { downloads: [...liveDownloads, ...pending] };
 }
 
-// ── Format Cache ──
-const formatCache = new Map();
-const CACHE_TTL = 5 * 60 * 1000;
-const pendingDownloadByUrl = new Map();
-const PENDING_DOWNLOAD_TTL = 2 * 60 * 1000;
-const progressSamplesByDownloadId = new Map();
-
 // ── Message Handler ──
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  const { action, data } = message;
+  const { action, data } = message || {};
 
   switch (action) {
     case MSG.FETCH_FORMATS:
@@ -355,8 +394,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
       return true;
 
+    case MSG.CANCEL_DOWNLOAD:
+      handleCancelDownload(data).then(sendResponse).catch((err) =>
+        sendResponse({ error: err.message })
+      );
+      return true;
+
+    case MSG.RETRY_DOWNLOAD:
+      handleRetryDownload(data, sender.tab?.id).then(sendResponse).catch((err) =>
+        sendResponse({ error: err.message })
+      );
+      return true;
+
     case MSG.GET_HISTORY:
-      getHistory().then((history) => sendResponse({ history }));
+      YTQD_Storage.getHistory().then((history) => sendResponse({ history })).catch((err) =>
+        sendResponse({ error: err.message })
+      );
       return true;
 
     case MSG.GET_ACTIVE_DOWNLOADS:
@@ -366,18 +419,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case MSG.CLEAR_HISTORY:
-      storageSet({ ytqd_history: [] }).then(() => sendResponse({ ok: true }));
+      YTQD_Storage.clearHistory().then(() => {
+        broadcastHistoryUpdated([]);
+        sendResponse({ ok: true });
+      }).catch((err) => sendResponse({ error: err.message }));
       return true;
 
     case MSG.GET_SETTINGS:
-      getSettings().then((settings) => sendResponse({ settings }));
+      YTQD_Storage.getSettings().then((settings) => sendResponse({ settings })).catch((err) =>
+        sendResponse({ error: err.message })
+      );
       return true;
 
     case MSG.UPDATE_SETTINGS:
-      getSettings().then((current) => {
-        const updated = { ...current, ...data };
-        return storageSet({ ytqd_settings: updated });
-      }).then(() => sendResponse({ ok: true }));
+      YTQD_Storage.updateSettings(data).then(() => sendResponse({ ok: true })).catch((err) =>
+        sendResponse({ error: err.message })
+      );
       return true;
 
     case MSG.FETCH_FILESIZE:
@@ -395,7 +452,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // ── Fetch Formats ──
 
 async function handleFetchFormats({ videoId }) {
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+  if (!videoId || !YTQD_CONSTANTS.VIDEO_ID_REGEX.test(videoId)) {
     throw new Error('Invalid video ID');
   }
 
@@ -417,18 +474,69 @@ async function handleFetchFormats({ videoId }) {
   return result;
 }
 
-// ── Start Download ──
+// ── Start / Bind / Cancel / Retry Download ──
+
+async function bindChromeDownload(downloadId, trackingInfo, item) {
+  if (cancelledClientIds.has(trackingInfo.clientId)) {
+    await downloadsCancel(downloadId);
+    return;
+  }
+
+  const existingRecord = await YTQD_Storage.findHistoryRecord({
+    clientId: trackingInfo.clientId,
+  });
+  if (existingRecord?.status === STATUS.CANCELLED) {
+    await downloadsCancel(downloadId);
+    return;
+  }
+
+  const filename = extractBaseName(item?.filename || '') || trackingInfo.filename || '';
+  const bytesReceived = Math.max(0, Number(item?.bytesReceived || 0));
+  const totalBytes = Math.max(0, Number(item?.totalBytes || 0));
+  const progress = totalBytes > 0 ? Math.min(100, (bytesReceived / totalBytes) * 100) : 0;
+
+  await YTQD_Storage.addActiveDownload(downloadId, {
+    ...trackingInfo,
+    filename,
+    state: item?.state || 'in_progress',
+    bytesReceived,
+    totalBytes,
+    progress,
+    speedBps: 0,
+    etaSeconds: null,
+  });
+
+  const history = await YTQD_Storage.upsertHistoryRecord({
+    clientId: trackingInfo.clientId,
+    chromeDownloadId: downloadId,
+    status: STATUS.DOWNLOADING,
+    bytesReceived,
+    totalBytes,
+    progress,
+    error: null,
+  });
+  broadcastHistoryUpdated(history);
+
+  const liveProgress = buildDownloadProgress(downloadId, {
+    ...trackingInfo,
+    filename,
+    downloadId,
+    startTime: trackingInfo.createdAt || Date.now(),
+    state: item?.state || 'in_progress',
+  }, item);
+  notifyProgressUpdate(trackingInfo, liveProgress);
+}
 
 async function handleStartDownload(data, tabId) {
-  const { videoId, formatId, quality, ext, title, type } = data;
+  const { videoId, formatId, quality, ext, title, type } = data || {};
 
-  if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+  if (!videoId || !YTQD_CONSTANTS.VIDEO_ID_REGEX.test(videoId)) {
     throw new Error('Invalid video ID');
   }
 
-  const base = await getApiBase();
+  const clientId = data.clientId || YTQD_CONSTANTS.generateClientId();
+  const { base, apiKey } = await getApiConfig();
 
-  // Build a clean filename: "Video Title - 1080p.mp4" or "Video Title - 320kbps.mp3"
   const safeTitle = (title || 'video')
     .replace(/[<>:"/\\|?*]/g, '_')
     .replace(/\s+/g, ' ')
@@ -439,80 +547,115 @@ async function handleStartDownload(data, tabId) {
   const fileExt = type === 'audio' ? 'mp3' : (ext || 'mp4');
   const filename = `${safeTitle} - ${qualitySuffix}.${fileExt}`;
 
-  // Build download URL — include ALL params the backend needs
   const params = new URLSearchParams({
     formatId: formatId || '',
     type: type || 'video',
     quality: quality || '',
     title: title || '',
   });
+  if (apiKey) {
+    params.set('apiKey', apiKey);
+  }
   const downloadUrl = `${base}/video/download/${videoId}?${params.toString()}`;
 
+  const createdAt = Date.now();
   const trackingInfo = {
+    clientId,
     videoId,
+    formatId: formatId || '',
     title: safeTitle,
     quality: qualitySuffix,
     format: fileExt,
+    ext: fileExt,
     type: type || 'video',
     tabId: tabId || null,
+    createdAt,
   };
 
-  // Register in pendingDownloadByUrl immediately so client-side GET_ACTIVE_DOWNLOADS returns it
-  const pendingId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  pendingDownloadByUrl.set(downloadUrl, {
+  // 1. Instant optimistic insert in client-owned history BEFORE chrome.downloads.download
+  const initialHistory = await YTQD_Storage.upsertHistoryRecord({
+    clientId,
+    chromeDownloadId: null,
+    videoId,
+    formatId: formatId || '',
+    type: type || 'video',
+    quality: qualitySuffix,
+    ext: fileExt,
+    title: safeTitle,
+    status: STATUS.PREPARING,
+    bytesReceived: 0,
+    totalBytes: 0,
+    progress: 5,
+    speed: 0,
+    eta: null,
+    error: null,
+    createdAt,
+  });
+  broadcastHistoryUpdated(initialHistory);
+
+  // 2. Persist pending mapping in chrome.storage.session before starting download
+  const pendingId = `pending-${createdAt}-${Math.random().toString(36).slice(2, 6)}`;
+  await setPendingDownload(downloadUrl, {
     ...trackingInfo,
     downloadId: pendingId,
     downloadUrl,
     fingerprint: extractDownloadFingerprint(downloadUrl),
-    createdAt: Date.now(),
     progress: 5,
   });
 
-  // Preferred: direct downloads API. For heavy video processing fallback to helper tab if needed.
   if ((type || 'video') === 'video') {
     try {
       const downloadId = await startTrackedDownload(downloadUrl, filename, trackingInfo, 60000);
-      pendingDownloadByUrl.delete(downloadUrl);
-      return { ok: true, downloadId, method: 'downloads' };
+      await deletePendingDownload(downloadUrl);
+      return { ok: true, clientId, downloadId, method: 'downloads' };
     } catch (err) {
-      pendingDownloadByUrl.delete(downloadUrl);
+      if (cancelledClientIds.has(clientId)) {
+        await deletePendingDownload(downloadUrl);
+        return { ok: true, clientId, cancelled: true };
+      }
+      await deletePendingDownload(downloadUrl);
       console.warn('[YTQD] Direct video download start failed, using helper tab fallback:', err.message);
-      await startVideoDownloadViaTab(downloadUrl, trackingInfo);
-      return { ok: true, method: 'tab-fallback' };
+      try {
+        await startVideoDownloadViaTab(downloadUrl, trackingInfo);
+        return { ok: true, clientId, method: 'tab-fallback' };
+      } catch (tabErr) {
+        const failedHistory = await YTQD_Storage.upsertHistoryRecord({
+          clientId,
+          status: STATUS.FAILED,
+          speed: 0,
+          eta: null,
+          error: tabErr.message || 'Download failed',
+        });
+        broadcastHistoryUpdated(failedHistory);
+        throw tabErr;
+      }
     }
   }
 
   try {
     const downloadId = await startTrackedDownload(downloadUrl, filename, trackingInfo, 15000);
-    pendingDownloadByUrl.delete(downloadUrl);
-    return { ok: true, downloadId, method: 'downloads' };
+    await deletePendingDownload(downloadUrl);
+    return { ok: true, clientId, downloadId, method: 'downloads' };
   } catch (err) {
-    pendingDownloadByUrl.delete(downloadUrl);
+    await deletePendingDownload(downloadUrl);
+    if (!cancelledClientIds.has(clientId)) {
+      const failedHistory = await YTQD_Storage.upsertHistoryRecord({
+        clientId,
+        status: STATUS.FAILED,
+        speed: 0,
+        eta: null,
+        error: err.message || 'Download failed',
+      });
+      broadcastHistoryUpdated(failedHistory);
+    }
     throw err;
   }
 }
 
 async function startTrackedDownload(downloadUrl, filename, trackingInfo, timeoutMs) {
   const downloadId = await startDownloadWithTimeout(downloadUrl, filename, timeoutMs);
-  await addActiveDownload(downloadId, {
-    ...trackingInfo,
-    filename,
-  });
-
-  try {
-    const [item] = await downloadsSearch({ id: downloadId });
-    const progress = buildDownloadProgress(downloadId, {
-      ...trackingInfo,
-      filename,
-      downloadId,
-      startTime: Date.now(),
-      state: 'in_progress',
-    }, item);
-    notifyProgressUpdate(trackingInfo, progress);
-  } catch (err) {
-    console.warn('[YTQD] Could not fetch initial download stats:', err.message);
-  }
-
+  const [item] = await downloadsSearch({ id: downloadId }).catch(() => []);
+  await bindChromeDownload(downloadId, { ...trackingInfo, filename }, item);
   return downloadId;
 }
 
@@ -551,7 +694,8 @@ function startDownloadWithTimeout(url, filename, timeoutMs) {
 }
 
 async function startVideoDownloadViaTab(downloadUrl, trackingInfo) {
-  pendingDownloadByUrl.set(downloadUrl, {
+  await pruneStalePendingDownloads();
+  await setPendingDownload(downloadUrl, {
     ...trackingInfo,
     downloadUrl,
     fingerprint: extractDownloadFingerprint(downloadUrl),
@@ -559,37 +703,41 @@ async function startVideoDownloadViaTab(downloadUrl, trackingInfo) {
     helperTabId: null,
   });
 
-  // Remove stale pending mappings to avoid memory growth across long sessions.
-  const now = Date.now();
-  for (const [url, info] of pendingDownloadByUrl.entries()) {
-    if (!info.createdAt || now - info.createdAt > PENDING_DOWNLOAD_TTL) {
-      pendingDownloadByUrl.delete(url);
-    }
-  }
-
   await new Promise((resolve, reject) => {
-    chrome.tabs.create({ url: downloadUrl, active: false }, (tab) => {
+    chrome.tabs.create({ url: downloadUrl, active: false }, async (tab) => {
       if (chrome.runtime.lastError) {
-        pendingDownloadByUrl.delete(downloadUrl);
+        await deletePendingDownload(downloadUrl);
         reject(new Error(chrome.runtime.lastError.message));
         return;
       }
 
       if (tab && typeof tab.id === 'number') {
+        await loadPendingMap();
         const current = pendingDownloadByUrl.get(downloadUrl);
         if (current) {
           current.helperTabId = tab.id;
-          pendingDownloadByUrl.set(downloadUrl, current);
+          await setPendingDownload(downloadUrl, current);
         }
 
-        // Safety cleanup: if no download item is created within TTL, remove stale helper tab.
-        setTimeout(() => {
+        setTimeout(async () => {
+          await loadPendingMap();
           const pending = pendingDownloadByUrl.get(downloadUrl);
           if (pending && pending.helperTabId === tab.id) {
-            pendingDownloadByUrl.delete(downloadUrl);
+            await deletePendingDownload(downloadUrl);
             chrome.tabs.remove(tab.id, () => {
               void chrome.runtime.lastError;
             });
+            const record = await YTQD_Storage.findHistoryRecord({ clientId: pending.clientId });
+            if (record && record.status === STATUS.PREPARING) {
+              const history = await YTQD_Storage.upsertHistoryRecord({
+                clientId: pending.clientId,
+                status: STATUS.FAILED,
+                speed: 0,
+                eta: null,
+                error: 'Download timed out while preparing on server.',
+              });
+              broadcastHistoryUpdated(history);
+            }
           }
         }, PENDING_DOWNLOAD_TTL);
       }
@@ -598,47 +746,103 @@ async function startVideoDownloadViaTab(downloadUrl, trackingInfo) {
   });
 }
 
+async function handleCancelDownload({ clientId, chromeDownloadId } = {}) {
+  if (clientId) {
+    cancelledClientIds.add(clientId);
+  }
+
+  const record = await YTQD_Storage.findHistoryRecord({ clientId, chromeDownloadId });
+  const targetClientId = clientId || record?.clientId;
+  const targetDownloadId = typeof chromeDownloadId === 'number'
+    ? chromeDownloadId
+    : record?.chromeDownloadId;
+
+  const removedPending = await deletePendingByClientId(targetClientId);
+  if (typeof removedPending?.helperTabId === 'number') {
+    chrome.tabs.remove(removedPending.helperTabId, () => {
+      void chrome.runtime.lastError;
+    });
+  }
+
+  if (typeof targetDownloadId === 'number') {
+    await downloadsCancel(targetDownloadId);
+    await YTQD_Storage.removeActiveDownload(targetDownloadId);
+    progressSamplesByDownloadId.delete(targetDownloadId);
+  }
+
+  if (targetClientId) {
+    const history = await YTQD_Storage.upsertHistoryRecord({
+      clientId: targetClientId,
+      status: STATUS.CANCELLED,
+      speed: 0,
+      eta: null,
+      error: null,
+    });
+    broadcastHistoryUpdated(history);
+  }
+
+  return { ok: true, clientId: targetClientId };
+}
+
+async function handleRetryDownload(data = {}, tabId) {
+  const existing = data.clientId
+    ? await YTQD_Storage.findHistoryRecord({ clientId: data.clientId })
+    : null;
+
+  const payload = {
+    videoId: data.videoId || existing?.videoId,
+    formatId: data.formatId ?? existing?.formatId ?? '',
+    type: data.type || existing?.type || 'video',
+    quality: data.quality || existing?.quality || '',
+    ext: data.ext || existing?.ext || 'mp4',
+    title: data.title || existing?.title || 'video',
+  };
+
+  return handleStartDownload(payload, tabId);
+}
+
 chrome.downloads.onCreated.addListener(async (item) => {
+  await loadPendingMap();
   const matched = findPendingVideoMatch(item);
   if (!matched) return;
 
   const { key, info: match } = matched;
-  pendingDownloadByUrl.delete(key);
-  try {
-    await addActiveDownload(item.id, {
-      ...match,
-      filename: extractBaseName(item.filename || ''),
+  await deletePendingDownload(key);
+
+  if (typeof match.helperTabId === 'number') {
+    chrome.tabs.remove(match.helperTabId, () => {
+      void chrome.runtime.lastError;
     });
+  }
 
-    const progress = buildDownloadProgress(item.id, {
-      ...match,
-      filename: extractBaseName(item.filename || ''),
-      downloadId: item.id,
-      state: item.state || 'in_progress',
-      startTime: Date.now(),
-    }, item);
-    notifyProgressUpdate(match, progress);
-
-    if (typeof match.helperTabId === 'number') {
-      chrome.tabs.remove(match.helperTabId, () => {
-        // Ignore tab-close errors (tab may already be gone).
-        void chrome.runtime.lastError;
-      });
-    }
+  try {
+    await bindChromeDownload(item.id, match, item);
   } catch (err) {
-    console.warn('[YTQD] Failed to bind fallback-created video download to tracker:', err.message);
+    console.warn('[YTQD] Failed to bind created download to tracker:', err.message);
   }
 });
 
 // ── Download Progress Tracking ──
 
 chrome.downloads.onChanged.addListener(async (delta) => {
-  const { ytqd_active } = await storageGet('ytqd_active');
-  const active = ytqd_active || {};
+  const active = await YTQD_Storage.getActiveDownloads();
   const downloadId = Number(delta.id);
-  const info = active[downloadId];
+  let info = active[downloadId];
 
-  if (!info) return;
+  if (!info) {
+    const record = await YTQD_Storage.findHistoryRecord({ chromeDownloadId: downloadId });
+    if (!record) return;
+    info = {
+      clientId: record.clientId,
+      videoId: record.videoId,
+      formatId: record.formatId,
+      title: record.title,
+      quality: record.quality,
+      format: record.ext,
+      type: record.type,
+      startTime: record.createdAt,
+    };
+  }
 
   let item;
   try {
@@ -649,6 +853,52 @@ chrome.downloads.onChanged.addListener(async (delta) => {
   }
 
   const progress = buildDownloadProgress(downloadId, info, item);
+  const finalState = delta.state?.current || progress.state;
+
+  if (finalState === 'complete') {
+    const history = await YTQD_Storage.upsertHistoryRecord({
+      clientId: info.clientId,
+      chromeDownloadId: downloadId,
+      status: STATUS.COMPLETED,
+      bytesReceived: progress.totalBytes || progress.bytesReceived,
+      totalBytes: progress.totalBytes || progress.bytesReceived,
+      progress: 100,
+      speed: 0,
+      eta: 0,
+      error: null,
+    });
+    await YTQD_Storage.removeActiveDownload(downloadId);
+    progressSamplesByDownloadId.delete(downloadId);
+    broadcastHistoryUpdated(history);
+    sendMessageToTab(info.tabId, MSG.DOWNLOAD_COMPLETE, {
+      filename: info.title,
+      quality: info.quality,
+    });
+    return;
+  }
+
+  if (finalState === 'interrupted') {
+    const errCode = delta.error?.current || item?.error || '';
+    const isCancelled = errCode === 'USER_CANCELED' || cancelledClientIds.has(info.clientId);
+    const history = await YTQD_Storage.upsertHistoryRecord({
+      clientId: info.clientId,
+      chromeDownloadId: downloadId,
+      status: isCancelled ? STATUS.CANCELLED : STATUS.FAILED,
+      speed: 0,
+      eta: null,
+      error: isCancelled ? null : (errCode || 'Download interrupted'),
+    });
+    await YTQD_Storage.removeActiveDownload(downloadId);
+    progressSamplesByDownloadId.delete(downloadId);
+    broadcastHistoryUpdated(history);
+    if (!isCancelled) {
+      sendMessageToTab(info.tabId, MSG.DOWNLOAD_ERROR, {
+        error: `Download interrupted: ${errCode || 'unknown'}`,
+      });
+    }
+    return;
+  }
+
   active[downloadId] = {
     ...info,
     filename: progress.filename || info.filename || '',
@@ -659,41 +909,21 @@ chrome.downloads.onChanged.addListener(async (delta) => {
     etaSeconds: progress.etaSeconds,
     state: progress.state,
   };
-  await storageSet({ ytqd_active: active });
+  await YTQD_Storage.set({ ytqd_active: active });
+
+  const history = await YTQD_Storage.upsertHistoryRecord({
+    clientId: info.clientId,
+    chromeDownloadId: downloadId,
+    status: STATUS.DOWNLOADING,
+    bytesReceived: progress.bytesReceived,
+    totalBytes: progress.totalBytes,
+    progress: progress.progress,
+    speed: progress.speedBps,
+    eta: progress.etaSeconds,
+    error: null,
+  });
+  broadcastHistoryUpdated(history);
   notifyProgressUpdate(info, progress);
-
-  const finalState = delta.state?.current || progress.state;
-  if (finalState === 'complete') {
-    await addToHistory({
-      videoId: info.videoId,
-      title: info.title,
-      quality: info.quality,
-      format: info.format,
-      status: 'complete',
-      size: progress.totalBytes || undefined,
-    });
-    await removeActiveDownload(downloadId);
-    sendMessageToTab(info.tabId, MSG.DOWNLOAD_COMPLETE, {
-      filename: info.title,
-      quality: info.quality,
-    });
-    return;
-  }
-
-  if (finalState === 'interrupted') {
-    await addToHistory({
-      videoId: info.videoId,
-      title: info.title,
-      quality: info.quality,
-      format: info.format,
-      status: 'failed',
-      error: delta.error?.current,
-    });
-    await removeActiveDownload(downloadId);
-    sendMessageToTab(info.tabId, MSG.DOWNLOAD_ERROR, {
-      error: `Download interrupted: ${delta.error?.current || 'unknown'}`,
-    });
-  }
 });
 
 // ── Keyboard Shortcut ──
@@ -701,8 +931,10 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 chrome.commands.onCommand.addListener(async (command) => {
   if (command === 'download-video') {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab && tab.url?.includes('youtube.com/watch')) {
-      chrome.tabs.sendMessage(tab.id, { action: MSG.OPEN_MODAL, data: {} });
+    if (tab && YTQD_CONSTANTS.isSupportedYouTubeUrl(tab.url)) {
+      chrome.tabs.sendMessage(tab.id, { action: MSG.OPEN_MODAL, data: {} }, () => {
+        void chrome.runtime.lastError;
+      });
     }
   }
 });
@@ -712,14 +944,16 @@ chrome.commands.onCommand.addListener(async (command) => {
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
     console.log('[YTQD] Extension installed');
-    storageSet({
+    YTQD_Storage.set({
       ytqd_settings: {
         preferredQuality: '1080p',
         preferredFormat: 'mp4',
-        backendUrl: API_BASE,
+        backendUrl: YTQD_CONSTANTS.API_BASE_URL,
+        apiKey: '',
         showToastNotifications: true,
+        autoSelectBestQuality: false,
       },
-      ytqd_history: [],
+      downloadHistory: [],
       ytqd_active: {},
     });
   }
@@ -728,10 +962,10 @@ chrome.runtime.onInstalled.addListener((details) => {
 // ── Fetch exact format filesize ──
 
 async function handleFetchFilesize({ videoId, formatId }) {
-  if (!videoId || !formatId) {
+  if (!videoId || !YTQD_CONSTANTS.VIDEO_ID_REGEX.test(videoId) || !formatId) {
     throw new Error('Invalid parameters');
   }
-  return apiRequest(`/video/filesize/${videoId}/${formatId}`);
+  return apiRequest(`/video/filesize/${videoId}/${encodeURIComponent(formatId)}`);
 }
 
 console.log('[YTQD] Service worker loaded');

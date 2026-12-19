@@ -6,18 +6,17 @@
     "author": "YT Quick Download",
 
     "icons": {
-        "16": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-        "48": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-        "128": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png"
+        "16": "icons/icon-16.png",
+        "48": "icons/icon-48.png",
+        "128": "icons/icon-128.png"
     },
 
-    "permissions": ["activeTab", "scripting", "downloads", "storage", "tabs"],
+    "permissions": ["activeTab", "downloads", "storage", "tabs"],
 
     "host_permissions": ["*://*.youtube.com/*", "http://localhost:3000/*"],
 
     "background": {
-        "service_worker": "background/service-worker.js",
-        "type": "module"
+        "service_worker": "background/service-worker.js"
     },
 
     "content_scripts": [
@@ -26,7 +25,6 @@
             "js": [
                 "utils/constants.js",
                 "utils/messaging.js",
-                "utils/storage.js",
                 "content/detector.js",
                 "content/injector.js",
                 "content/content.js"
@@ -39,9 +37,9 @@
     "action": {
         "default_popup": "popup/popup.html",
         "default_icon": {
-            "16": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-            "48": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-            "128": "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png"
+            "16": "icons/icon-16.png",
+            "48": "icons/icon-48.png",
+            "128": "icons/icon-128.png"
         },
         "default_title": "YT Quick Download"
     },
@@ -63,10 +61,11 @@
     "web_accessible_resources": [
         {
             "resources": [
-                "icons/ChatGPT Image May 26, 2026, 08_23_40 PM.png",
-                "icons/icon.png"
+                "icons/icon-16.png",
+                "icons/icon-48.png",
+                "icons/icon-128.png"
             ],
-            "matches": ["<all_urls>"]
+            "matches": ["*://*.youtube.com/*"]
         }
     ]
 }

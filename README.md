@@ -149,6 +149,7 @@ curl http://localhost:3000/api/health/ytdlp
 | GET | `/api/video/download/:videoId?formatId=...&type=...` | Stream download |
 | GET | `/api/video/info/:videoId` | Video metadata |
 | GET | `/api/video/thumbnail/:videoId` | Thumbnail URL |
+| GET | `/api/video/filesize/:videoId/:formatId` | Exact resolved filesize |
 | GET | `/api/health` | Server health |
 | GET | `/api/health/ytdlp` | yt-dlp availability |
 
@@ -200,15 +201,22 @@ YouTube sets `<html dark>` attribute. Our CSS uses `html[dark] .ytqd-*` selector
 ## Configuration
 
 ### Extension Settings (via popup)
-- **Default Quality** — Pre-selects preferred quality in modal
-- **Backend URL** — Point to your backend server
+- **Default Quality** — Pre-selects/highlights preferred quality in modal
+- **Backend URL** — Point to your backend server (note: non-`localhost:3000` hosts also require updating `host_permissions` in `extension/manifest.json`)
 
 ### Backend Environment (.env)
 - `PORT` — Server port (default: 3000)
+- `TRUST_PROXY` — Express `trust proxy` setting (default: 1)
+- `API_KEY` — Optional API key required for `/api/video/*` when set (recommended in production)
 - `ALLOWED_ORIGINS` — CORS whitelist
-- `RATE_LIMIT_MAX` — Requests per minute
-- `YTDLP_PATH` — Custom yt-dlp binary path
-- `FFMPEG_PATH` — Custom ffmpeg binary path
+- `RATE_LIMIT_MAX` — General requests per minute (default: 30)
+- `DOWNLOAD_RATE_LIMIT_MAX` — Download requests per minute (default: 10)
+- `MAX_CONCURRENT_DOWNLOADS` — Max simultaneous `yt-dlp` downloads (default: 3)
+- `DOWNLOAD_TIMEOUT_MS` — Subprocess timeout in ms (default: 600000)
+- `MAX_DOWNLOAD_FILESIZE` — Max `yt-dlp` filesize (default: 2G)
+- `YTDLP_PATH` — Custom `yt-dlp` binary path
+- `FFMPEG_PATH` — Custom `ffmpeg` binary path (`--ffmpeg-location`)
+- `DOWNLOAD_DIR` — Custom temp download directory (default: OS temp dir)
 
 ## Packaging for Chrome Web Store
 

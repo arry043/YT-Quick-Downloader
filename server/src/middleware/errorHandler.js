@@ -14,7 +14,8 @@ function errorHandler(err, req, res, _next) {
   }
 
   const statusCode = err.statusCode || err.status || 500;
-  const message = process.env.NODE_ENV === 'production'
+  const isExposedClientError = Boolean(err.expose) && statusCode >= 400 && statusCode < 500;
+  const message = process.env.NODE_ENV === 'production' && !isExposedClientError
     ? 'Internal server error'
     : err.message;
 

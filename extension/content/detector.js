@@ -47,9 +47,8 @@ const YTQD_Detector = (() => {
 
   function onVideoChange(callback) { if (typeof callback === 'function') _callbacks.push(callback); }
   function getCurrentVideoId() { return _currentVideoId; }
-  function forceCheck() { _currentVideoId = null; checkPage(); }
 
-  return { init, onVideoChange, getCurrentVideoId, extractVideoId, forceCheck };
+  return { init, onVideoChange, getCurrentVideoId, extractVideoId };
 })();
 
 if (typeof window !== 'undefined') window.YTQD_Detector = YTQD_Detector;

@@ -17,8 +17,14 @@ module.exports = {
 
   AUDIO_QUALITY_MAP: {
     '320kbps': 'bestaudio',
-    '128kbps': 'worstaudio',
+    '192kbps': 'bestaudio[abr<=192]/bestaudio',
+    '128kbps': 'bestaudio[abr<=128]/bestaudio',
   },
+
+  // Download safety limits
+  MAX_CONCURRENT_DOWNLOADS: 3,
+  DOWNLOAD_TIMEOUT_MS: 10 * 60 * 1000,
+  MAX_DOWNLOAD_FILESIZE: '2G',
 
   // yt-dlp error patterns for known edge cases
   ERROR_PATTERNS: {

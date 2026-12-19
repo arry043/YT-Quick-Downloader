@@ -20,6 +20,9 @@ const YTQD_CONSTANTS = {
     DOWNLOAD_PROGRESS: 'DOWNLOAD_PROGRESS',
     DOWNLOAD_COMPLETE: 'DOWNLOAD_COMPLETE',
     DOWNLOAD_ERROR:    'DOWNLOAD_ERROR',
+    HISTORY_UPDATED:   'HISTORY_UPDATED',
+    CANCEL_DOWNLOAD:   'CANCEL_DOWNLOAD',
+    RETRY_DOWNLOAD:    'RETRY_DOWNLOAD',
     GET_ACTIVE_DOWNLOADS: 'GET_ACTIVE_DOWNLOADS',
     GET_HISTORY:       'GET_HISTORY',
     CLEAR_HISTORY:     'CLEAR_HISTORY',
@@ -67,15 +70,41 @@ const YTQD_CONSTANTS = {
     AUDIO: ['128kbps', '320kbps'],
   },
 
+  DOWNLOAD_STATUS: {
+    PREPARING:   'preparing',
+    DOWNLOADING: 'downloading',
+    COMPLETED:   'completed',
+    FAILED:      'failed',
+    CANCELLED:   'cancelled',
+  },
+
   // ──────────────────────────────────────────
   // Misc
   // ──────────────────────────────────────────
   VIDEO_ID_REGEX: /^[a-zA-Z0-9_-]{11}$/,
   MAX_HISTORY: 100,
   FORMAT_CACHE_TTL: 5 * 60 * 1000, // 5 minutes
+
+  generateClientId() {
+    return `ytqd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  },
+
+  isSupportedYouTubeUrl(url) {
+    try {
+      const u = new URL(url);
+      if (!u.hostname.endsWith('youtube.com')) return false;
+      if (u.pathname === '/watch') {
+        const vid = u.searchParams.get('v');
+        return Boolean(vid && YTQD_CONSTANTS.VIDEO_ID_REGEX.test(vid));
+      }
+      return /^\/(shorts|embed)\/[a-zA-Z0-9_-]{11}/.test(u.pathname);
+    } catch {
+      return false;
+    }
+  },
 };
 
-// Make available in both content scripts and ES modules
-if (typeof window !== 'undefined') {
-  window.YTQD_CONSTANTS = YTQD_CONSTANTS;
+// Make available in content scripts, popup, and service worker
+if (typeof globalThis !== 'undefined') {
+  globalThis.YTQD_CONSTANTS = YTQD_CONSTANTS;
 }

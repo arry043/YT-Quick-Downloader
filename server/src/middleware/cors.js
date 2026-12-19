@@ -4,6 +4,10 @@
 
 const cors = require('cors');
 
+function escapeRegex(str) {
+  return str.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function createCorsMiddleware() {
   const allowedOriginsEnv = process.env.ALLOWED_ORIGINS || '';
   const patterns = allowedOriginsEnv
@@ -13,13 +17,15 @@ function createCorsMiddleware() {
 
   return cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (e.g., server-to-server, curl)
+      // Requests without an Origin header (e.g. chrome.downloads, curl, server-to-server)
+      // are allowed when credentials are disabled; public deployments should pair with API_KEY.
       if (!origin) return callback(null, true);
 
       // Check against patterns (supports wildcards like chrome-extension://*)
       const allowed = patterns.some((pattern) => {
         if (pattern.includes('*')) {
-          const regex = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
+          const escaped = pattern.split('*').map(escapeRegex).join('.*');
+          const regex = new RegExp(`^${escaped}$`);
           return regex.test(origin);
         }
         return origin === pattern;
@@ -36,9 +42,9 @@ function createCorsMiddleware() {
         }
       }
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-    credentials: true,
+    methods: ['GET', 'HEAD', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key'],
+    credentials: false,
     maxAge: 86400,
   });
 }

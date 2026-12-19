@@ -102,7 +102,7 @@ html[dark] {
 .ytqd-modal-overlay {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;
-  z-index: 2147483647;
+  z-index: 2147483646;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -317,14 +317,9 @@ html[dark] {
   background: rgba(62, 166, 255, 0.08);
 }
 
-.ytqd-format-item.ytqd-downloading {
-  opacity: 0.7;
-  pointer-events: none;
-}
-
-.ytqd-format-item.ytqd-download-started {
-  border-color: var(--ytqd-success);
-  background: rgba(46, 125, 50, 0.08);
+.ytqd-format-item.ytqd-preferred {
+  border-color: rgba(62, 166, 255, 0.55);
+  background: rgba(62, 166, 255, 0.06);
 }
 
 .ytqd-format-info {
@@ -582,11 +577,39 @@ html[dark] .ytqd-error {
   overflow: hidden;
 }
 
+.ytqd-download-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .ytqd-download-row-percent {
   font-size: 11px;
   color: #9fd0ff;
   font-weight: 700;
   flex-shrink: 0;
+}
+
+.ytqd-download-cancel {
+  border: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1);
+  color: #cfd8e3;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.ytqd-download-cancel:hover {
+  background: rgba(211, 47, 47, 0.35);
+  color: #ffcdd2;
 }
 
 .ytqd-download-row-meta {
@@ -645,7 +668,7 @@ html[dark] .ytqd-error {
   position: fixed;
   bottom: 24px;
   left: 24px;
-  z-index: 100000;
+  z-index: 2147483647;
   display: flex;
   flex-direction: column;
   gap: 8px;
