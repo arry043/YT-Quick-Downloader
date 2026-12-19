@@ -15,11 +15,14 @@ const logger = require('../utils/logger');
 const { MAX_CONCURRENT_DOWNLOADS, PROCESS_KILL_GRACE_MS } = require('../utils/constants');
 
 const MAX_ACTIVE_REQUESTS = 200;
+const MAX_TERMINAL_REQUESTS = 500;
 const TOMBSTONE_TTL_MS = 2 * 60 * 1000;
+const TERMINAL_TTL_MS = 5 * 60 * 1000;
 const ORPHAN_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
 
 const activeRequests = new Map();
 const cancelledTombstones = new Map();
+const terminalRequests = new Map();
 let activeDownloadCount = 0;
 
 function getMaxConcurrentDownloads() {
@@ -48,6 +51,11 @@ function pruneTombstones() {
   for (const [id, entry] of cancelledTombstones.entries()) {
     if (now - entry.createdAt > TOMBSTONE_TTL_MS) {
       cancelledTombstones.delete(id);
+    }
+  }
+  for (const [id, entry] of terminalRequests.entries()) {
+    if (now - entry.finishedAt > TERMINAL_TTL_MS) {
+      terminalRequests.delete(id);
     }
   }
 }
@@ -276,55 +284,118 @@ function registerRequest(requestId, { videoId, ownerToken, cancelToken } = {}) {
 }
 
 /**
- * Clean up all resources associated with a request entry.
+ * Clean up all resources associated with a request entry (idempotent).
  */
-async function cleanupRequest(entry) {
-  if (!entry) return;
-  activeRequests.delete(entry.requestId);
-
-  for (const stream of [...entry.streams]) {
-    try {
-      if (!stream.destroyed) stream.destroy();
-    } catch { /* ignore */ }
+async function cleanupRequest(entry, { terminalOutcome = null } = {}) {
+  if (!entry) return { cleanupComplete: true, durationMs: 0 };
+  if (entry._cleanupPromise) {
+    return entry._cleanupPromise;
   }
-  entry.streams.clear();
 
-  const terminations = [...entry.children].map((proc) => terminateProcess(proc));
-  await Promise.all(terminations);
-  entry.children.clear();
+  entry._cleanupPromise = (async () => {
+    const t0 = Date.now();
+    activeRequests.delete(entry.requestId);
 
-  for (const dir of [...entry.tempDirs]) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-    } catch (err) {
-      logger.warn(`Failed to cleanup temp dir ${dir}: ${err.message}`);
+    const activeStreams = entry.streams.size;
+    const activeProcs = entry.children.size;
+
+    if (String(process.env.ENABLE_DOWNLOAD_METRICS || '').toLowerCase() === 'true') {
+      logger.info(`[CLEANUP_START] requestId=${entry.requestId} activeStreams=${activeStreams} activeProcesses=${activeProcs}`);
     }
-  }
-  entry.tempDirs.clear();
+
+    for (const stream of [...entry.streams]) {
+      try {
+        if (!stream.destroyed) stream.destroy();
+      } catch { /* ignore */ }
+    }
+    entry.streams.clear();
+
+    const terminations = [...entry.children].map((proc) => terminateProcess(proc));
+    await Promise.all(terminations);
+    entry.children.clear();
+
+    for (const dir of [...entry.tempDirs]) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch (err) {
+        logger.warn(`Failed to cleanup temp dir ${dir}: ${err.message}`);
+      }
+    }
+    entry.tempDirs.clear();
+
+    const outcome = terminalOutcome || (entry.cancelled ? 'already_cancelled' : 'already_completed');
+    if (terminalRequests.size >= MAX_TERMINAL_REQUESTS) {
+      const oldest = terminalRequests.keys().next().value;
+      if (oldest) terminalRequests.delete(oldest);
+    }
+    terminalRequests.set(entry.requestId, {
+      outcome,
+      ownerHash: entry.ownerHash,
+      cancelTokenHash: entry.cancelTokenHash,
+      finishedAt: Date.now(),
+    });
+
+    const durationMs = Date.now() - t0;
+    const cleanupComplete = entry.streams.size === 0 && entry.children.size === 0 && entry.tempDirs.size === 0;
+
+    if (String(process.env.ENABLE_DOWNLOAD_METRICS || '').toLowerCase() === 'true') {
+      logger.info(`[CLEANUP_COMPLETE] requestId=${entry.requestId} activeProcesses=0 activeStreams=0 cleanupComplete=${cleanupComplete} durationMs=${durationMs}`);
+    }
+
+    return { cleanupComplete, durationMs };
+  })();
+
+  return entry._cleanupPromise;
 }
 
 /**
- * Cancel an active or pending-registration request by requestId.
- * Verifies ownership via ownerToken or cancelToken.
+ * Cancel an active, terminal, or pending-registration request by requestId.
+ * Returns explicit idempotent outcomes and verifies ownership.
  */
 async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
   pruneTombstones();
   if (!requestId) {
-    return { found: false, cancelled: false };
-  }
-
-  const entry = activeRequests.get(requestId);
-  if (!entry) {
-    // Store tombstone in case the download request arrives slightly after cancel
-    cancelledTombstones.set(requestId, {
-      ownerHash: hashOwnerToken(ownerToken),
-      createdAt: Date.now(),
-    });
-    return { found: false, cancelled: true, tombstone: true };
+    return { found: false, cancelled: false, outcome: 'not_found', cleanupComplete: true };
   }
 
   const callerOwnerHash = hashOwnerToken(ownerToken);
   const callerCancelHash = cancelToken ? hashOwnerToken(cancelToken) : null;
+
+  const entry = activeRequests.get(requestId);
+  if (!entry) {
+    // Check recent terminal requests first (e.g., Chrome closed HTTP socket just before /cancel arrived)
+    const terminal = terminalRequests.get(requestId);
+    if (terminal) {
+      const ownerMatches = terminal.ownerHash === callerOwnerHash;
+      const cancelTokenMatches = Boolean(terminal.cancelTokenHash && callerCancelHash && terminal.cancelTokenHash === callerCancelHash);
+      if (!ownerMatches && !cancelTokenMatches) {
+        const err = new Error('Forbidden: cannot cancel another user\'s download.');
+        err.statusCode = 403;
+        err.expose = true;
+        throw err;
+      }
+      return {
+        found: true,
+        cancelled: terminal.outcome === 'already_cancelled',
+        outcome: terminal.outcome,
+        cleanupComplete: true,
+      };
+    }
+
+    // Store tombstone in case the download request arrives slightly after cancel
+    cancelledTombstones.set(requestId, {
+      ownerHash: callerOwnerHash,
+      createdAt: Date.now(),
+    });
+    return {
+      found: false,
+      cancelled: true,
+      tombstone: true,
+      outcome: 'cancellation_pending',
+      cleanupComplete: true,
+    };
+  }
+
   const ownerMatches = entry.ownerHash === callerOwnerHash;
   const cancelTokenMatches = Boolean(entry.cancelTokenHash && callerCancelHash && entry.cancelTokenHash === callerCancelHash);
 
@@ -335,13 +406,19 @@ async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
     throw err;
   }
 
+  const wasAlreadyCancelled = entry.cancelled;
   entry.cancelled = true;
   if (!entry.controller.signal.aborted) {
     entry.controller.abort(new Error('Cancelled by client'));
   }
 
-  await cleanupRequest(entry);
-  return { found: true, cancelled: true };
+  const cleanupResult = await cleanupRequest(entry, { terminalOutcome: 'already_cancelled' });
+  return {
+    found: true,
+    cancelled: true,
+    outcome: wasAlreadyCancelled ? 'already_cancelled' : 'cancelled',
+    cleanupComplete: cleanupResult.cleanupComplete,
+  };
 }
 
 /**

@@ -85,7 +85,7 @@ async function cancelDownload(req, res, next) {
       cancelToken,
     });
 
-    logger.info(`Cancel request processed: requestId=${requestId}, found=${result.found}`);
+    logger.info(`[CANCEL_ACK] requestId=${requestId} outcome=${result.outcome} found=${result.found} cleanupComplete=${result.cleanupComplete}`);
     return res.json({ ok: true, requestId, ...result });
   } catch (err) {
     return next(err);

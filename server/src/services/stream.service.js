@@ -156,6 +156,16 @@ async function validateUpstreamUrl(rawUrl) {
  * - AbortSignal cancellation
  * - Clean stream destruction on mid-stream error (never appending JSON/HTML)
  */
+function createMeteringTransform(onBytes) {
+  return new Transform({
+    highWaterMark: 256 * 1024,
+    transform(chunk, _encoding, callback) {
+      if (onBytes) onBytes(chunk.length);
+      callback(null, chunk);
+    },
+  });
+}
+
 function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, onBytes, metrics = null } = {}) {
   return new Promise((resolve, reject) => {
     let totalBytes = 0;
@@ -171,9 +181,19 @@ function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, on
         }
         if (onBytes) onBytes(totalBytes);
         if (metrics) metrics.addResponseBytes(chunk.length);
-        callback(null, chunk);
+
+        const canContinue = this.push(chunk);
+        if (!canContinue && metrics) {
+          metrics.beginBackpressure();
+        }
+        callback();
       },
     });
+
+    const onDrain = () => {
+      if (metrics) metrics.endBackpressure();
+    };
+    res.on('drain', onDrain);
 
     const onAbort = () => {
       if (!readable.destroyed) readable.destroy(new Error('Aborted'));
@@ -199,6 +219,8 @@ function pipeReadableToResponse(readable, res, { maxBytes = Infinity, signal, on
     pipeline(readable, limiter, res, (err) => {
       if (signal) signal.removeEventListener('abort', onAbort);
       res.removeListener('close', onResClose);
+      res.removeListener('drain', onDrain);
+      if (metrics) metrics.endBackpressure();
 
       if (settled) return;
       settled = true;
@@ -265,6 +287,7 @@ module.exports = {
   commitStreamHeaders,
   validateUpstreamUrl,
   fetchUpstreamSafe,
+  createMeteringTransform,
   pipeReadableToResponse,
   isPrivateIp,
 };

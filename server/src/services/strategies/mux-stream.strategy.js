@@ -42,8 +42,13 @@ async function openUpstreamStream({ url, headers, signal, performanceMode, isAud
     err.canFallback = true;
     throw err;
   }
-  const readable = Readable.fromWeb(res.body, { highWaterMark: 256 * 1024 });
-  return readable;
+  const rawReadable = Readable.fromWeb(res.body, { highWaterMark: 256 * 1024 });
+  if (!metrics) return rawReadable;
+  const netMeter = streamService.createMeteringTransform((n) => {
+    metrics.addNetworkBytes(n, { isAudio, isRetry: false });
+  });
+  rawReadable.on('error', (err) => netMeter.destroy(err));
+  return rawReadable.pipe(netMeter);
 }
 
 async function executeMuxStream({
@@ -124,11 +129,16 @@ async function executeMuxStream({
     if (!audioPipeIn.destroyed) audioPipeIn.destroy();
   });
 
-  videoReadable.pipe(videoPipeIn);
-  audioReadable.pipe(audioPipeIn);
   if (metrics) {
-    videoReadable.on('data', (chunk) => metrics.addVideoBytes(chunk.length));
-    audioReadable.on('data', (chunk) => metrics.addAudioBytes(chunk.length));
+    const vInputMeter = streamService.createMeteringTransform((n) => metrics.addFfmpegInputBytes(n, { isAudio: false }));
+    const aInputMeter = streamService.createMeteringTransform((n) => metrics.addFfmpegInputBytes(n, { isAudio: true }));
+    entry.addStream(vInputMeter);
+    entry.addStream(aInputMeter);
+    videoReadable.pipe(vInputMeter).pipe(videoPipeIn);
+    audioReadable.pipe(aInputMeter).pipe(audioPipeIn);
+  } else {
+    videoReadable.pipe(videoPipeIn);
+    audioReadable.pipe(audioPipeIn);
   }
 
   const outputBridge = new PassThrough({ highWaterMark: 256 * 1024 });
@@ -164,7 +174,13 @@ async function executeMuxStream({
       }
       if (onFirstByte) onFirstByte();
       outputBridge.write(chunk);
-      ffmpegProc.stdout.pipe(outputBridge);
+      if (metrics) {
+        const ffOutMeter = streamService.createMeteringTransform((n) => metrics.addFfmpegOutputBytes(n));
+        entry.addStream(ffOutMeter);
+        ffmpegProc.stdout.pipe(ffOutMeter).pipe(outputBridge);
+      } else {
+        ffmpegProc.stdout.pipe(outputBridge);
+      }
       resolve();
     };
 
@@ -191,10 +207,6 @@ async function executeMuxStream({
     ffmpegProc.once('error', onError);
     ffmpegProc.once('close', onCloseBeforeData);
   });
-
-  if (metrics) {
-    ffmpegProc.stdout.on('data', (chunk) => metrics.addFfmpegOutputBytes(chunk.length));
-  }
 
   let ffmpegExitError = null;
   ffmpegProc.once('close', (code) => {

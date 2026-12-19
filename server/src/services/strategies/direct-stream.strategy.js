@@ -105,11 +105,11 @@ async function executeDirectStream({
   const acceptRanges = upstreamRes.headers.get('accept-ranges') === 'bytes';
   const contentRange = upstreamRes.status === 206 ? upstreamRes.headers.get('content-range') : null;
 
-  const readable = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
-  entry.addStream(readable);
+  const rawReadable = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
+  entry.addStream(rawReadable);
 
   let firstByteRecorded = false;
-  readable.once('data', () => {
+  const meteredReadable = streamService.createMeteringTransform((n) => {
     if (!firstByteRecorded) {
       firstByteRecorded = true;
       if (metrics) {
@@ -118,11 +118,11 @@ async function executeDirectStream({
       }
       if (onFirstByte) onFirstByte();
     }
+    if (metrics) metrics.addNetworkBytes(n, { isAudio: false, isRetry: false });
   });
-
-  if (metrics) {
-    readable.on('data', (chunk) => metrics.addVideoBytes(chunk.length));
-  }
+  entry.addStream(meteredReadable);
+  rawReadable.on('error', (err) => meteredReadable.destroy(err));
+  const readable = rawReadable.pipe(meteredReadable);
 
   streamService.commitStreamHeaders(res, {
     statusCode: upstreamRes.status === 206 ? 206 : 200,

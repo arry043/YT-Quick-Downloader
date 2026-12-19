@@ -8,7 +8,7 @@
 
 const streamService = require('./stream.service');
 const { probeRangeSupport } = require('./range-probe.service');
-const { OrderedByteStream } = require('./ordered-buffer.service');
+const { OrderedByteStream, getGlobalBufferedBytes, getMaxGlobalBufferBytes } = require('./ordered-buffer.service');
 const {
   AdaptiveConcurrencyController,
   tryAcquireGlobalConnection,
@@ -59,6 +59,37 @@ function parseRetryAfterSeconds(headerVal) {
   return 0;
 }
 
+function buildSegmentPlan(totalLength, segmentSize, firstByte = null) {
+  const segments = [];
+  let offset = 0;
+
+  if (firstByte && firstByte.length === 1) {
+    segments.push({
+      index: 0,
+      start: 0,
+      endExclusive: 1,
+      length: 1,
+      preseeded: firstByte,
+    });
+    offset = 1;
+  }
+
+  let idx = segments.length;
+  while (offset < totalLength) {
+    const endExclusive = Math.min(totalLength, offset + segmentSize);
+    segments.push({
+      index: idx++,
+      start: offset,
+      endExclusive,
+      length: endExclusive - offset,
+      preseeded: null,
+    });
+    offset = endExclusive;
+  }
+
+  return segments;
+}
+
 /**
  * Attempt to create an adaptive parallel Readable stream for an upstream URL.
  * Returns null if parallel downloading is disabled, in 'standard' mode,
@@ -96,33 +127,7 @@ async function createParallelMediaStream({
   }
 
   const segmentSize = getSegmentSizeBytes();
-  const segments = [];
-  let offset = 0;
-
-  // Reuse byte 0 from the probe so we never download it twice
-  if (probe.firstByte && probe.firstByte.length === 1) {
-    segments.push({
-      index: 0,
-      start: 0,
-      endExclusive: 1,
-      length: 1,
-      preseeded: probe.firstByte,
-    });
-    offset = 1;
-  }
-
-  let idx = segments.length;
-  while (offset < probe.totalLength) {
-    const endExclusive = Math.min(probe.totalLength, offset + segmentSize);
-    segments.push({
-      index: idx++,
-      start: offset,
-      endExclusive,
-      length: endExclusive - offset,
-      preseeded: null,
-    });
-    offset = endExclusive;
-  }
+  const segments = buildSegmentPlan(probe.totalLength, segmentSize, probe.firstByte);
 
   const concurrency = new AdaptiveConcurrencyController({ performanceMode, isAudio });
   const maxRetries = getMaxSegmentRetries();
@@ -140,9 +145,17 @@ async function createParallelMediaStream({
     totalSegments: segments.length,
     onDrain: () => scheduleMore(),
     onError: () => abortAll(),
+    onEmit: (n) => {
+      if (metrics) {
+        metrics.addOrderedEmittedBytes(n, { isAudio });
+      }
+    },
   });
 
   if (segments[0]?.preseeded) {
+    if (metrics) {
+      metrics.addNetworkBytes(segments[0].preseeded.length, { isAudio, isRetry: false });
+    }
     orderedStream.addSegment(0, [segments[0].preseeded]);
     nextSegmentIdx = 1;
   }
@@ -270,8 +283,7 @@ async function createParallelMediaStream({
             receivedBytes += usable.length;
             concurrency.recordBytes(usable.length);
             if (metrics) {
-              if (isAudio) metrics.addAudioBytes(usable.length);
-              else metrics.addVideoBytes(usable.length);
+              metrics.addNetworkBytes(usable.length, { isAudio, isRetry: attempt > 0 });
             }
           }
           if (receivedBytes >= seg.length) {
@@ -339,7 +351,12 @@ async function createParallelMediaStream({
 
       if (metrics) {
         metrics.setActiveConnections(activeWorkers);
-        metrics.setBufferUtilization(orderedStream.getUtilizationPct());
+        metrics.updateBufferState({
+          orderedBytes: orderedStream.bufferedBytes,
+          maxOrderedBytes: orderedStream.maxBufferBytes,
+          globalBytes: getGlobalBufferedBytes(),
+          maxGlobalBytes: getMaxGlobalBufferBytes(),
+        });
       }
 
       fetchSegmentWithRetry(seg)
@@ -359,7 +376,12 @@ async function createParallelMediaStream({
           releaseGlobalConnection();
           if (metrics) {
             metrics.setActiveConnections(activeWorkers);
-            metrics.setBufferUtilization(orderedStream.getUtilizationPct());
+            metrics.updateBufferState({
+              orderedBytes: orderedStream.bufferedBytes,
+              maxOrderedBytes: orderedStream.maxBufferBytes,
+              globalBytes: getGlobalBufferedBytes(),
+              maxGlobalBytes: getMaxGlobalBufferBytes(),
+            });
           }
           scheduleMore();
         });
@@ -378,6 +400,7 @@ async function createParallelMediaStream({
 
 module.exports = {
   createParallelMediaStream,
+  buildSegmentPlan,
   isParallelEnabled,
   getSegmentSizeBytes,
 };

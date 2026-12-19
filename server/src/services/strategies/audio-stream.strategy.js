@@ -21,6 +21,7 @@ async function executeAudioStream({
   entry,
   maxBytes,
   onFirstByte,
+  metrics = null,
 }) {
   const upstreamRes = await streamService.fetchUpstreamSafe(plan.audioFormat.url, {
     headers: plan.httpHeaders,
@@ -40,8 +41,15 @@ async function executeAudioStream({
     throw err;
   }
 
-  const audioReadable = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
-  entry.addStream(audioReadable);
+  const rawAudio = Readable.fromWeb(upstreamRes.body, { highWaterMark: 256 * 1024 });
+  entry.addStream(rawAudio);
+  const audioReadable = metrics
+    ? rawAudio.pipe(streamService.createMeteringTransform((n) => {
+        metrics.addNetworkBytes(n, { isAudio: true, isRetry: false });
+        metrics.addFfmpegInputBytes(n, { isAudio: true });
+      }))
+    : rawAudio;
+  if (audioReadable !== rawAudio) entry.addStream(audioReadable);
 
   const ffmpegArgs = [
     '-hide_banner',
@@ -98,9 +106,19 @@ async function executeAudioStream({
       if (settled) return;
       settled = true;
       cleanup();
+      if (metrics) {
+        metrics.markFirstOutputByte();
+        metrics.addFfmpegOutputBytes(chunk.length);
+      }
       if (onFirstByte) onFirstByte();
       outputBridge.write(chunk);
-      ffmpegProc.stdout.pipe(outputBridge);
+      if (metrics) {
+        const ffOutMeter = streamService.createMeteringTransform((n) => metrics.addFfmpegOutputBytes(n));
+        entry.addStream(ffOutMeter);
+        ffmpegProc.stdout.pipe(ffOutMeter).pipe(outputBridge);
+      } else {
+        ffmpegProc.stdout.pipe(outputBridge);
+      }
       resolve();
     };
 

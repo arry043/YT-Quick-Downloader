@@ -27,12 +27,13 @@ function getGlobalBufferedBytes() {
 }
 
 class OrderedByteStream extends Readable {
-  constructor({ totalSegments, maxBufferBytes, onDrain, onError } = {}) {
+  constructor({ totalSegments, maxBufferBytes, onDrain, onError, onEmit } = {}) {
     super({ highWaterMark: 256 * 1024 });
     this.totalSegments = totalSegments;
     this.maxBufferBytes = maxBufferBytes || getMaxOrderedBufferBytes();
     this.onDrain = onDrain || null;
     this.onError = onError || null;
+    this.onEmit = onEmit || null;
 
     this.nextExpectedIndex = 0;
     this.segments = new Map(); // index -> Buffer[]
@@ -103,6 +104,7 @@ class OrderedByteStream extends Readable {
         if (chunk.length === 0) continue;
         this.bufferedBytes = Math.max(0, this.bufferedBytes - chunk.length);
         globalBufferedBytes = Math.max(0, globalBufferedBytes - chunk.length);
+        if (this.onEmit) this.onEmit(chunk.length);
 
         const ok = this.push(chunk);
         if (!ok) {

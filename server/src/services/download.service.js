@@ -94,8 +94,10 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
   const performanceMode = resolvePerformanceMode(options.performanceMode);
   const metrics = new DownloadMetrics({
     requestId: entry.requestId,
+    mode: performanceMode,
     quality: options.quality || options.type || '',
   });
+  let terminalOutcome = 'already_completed';
 
   try {
     const plan = await formatResolver.resolveDownloadPlan(videoId, options, {
@@ -145,6 +147,7 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
         && plan.strategy !== 'temporary-file';
 
       if (!canFallback) {
+        terminalOutcome = entry.cancelled ? 'already_cancelled' : 'already_failed';
         throw strategyErr;
       }
 
@@ -160,11 +163,17 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
 
       return await executeTemporaryFile(strategyArgs);
     }
+  } catch (err) {
+    terminalOutcome = entry.cancelled || err?.isCancelled ? 'already_cancelled' : 'already_failed';
+    throw err;
   } finally {
     clearTimeout(timeoutTimer);
     res.removeListener('close', onResClose);
-    metrics.finish({ cancelled: entry.cancelled });
-    await processManager.cleanupRequest(entry);
+    const cleanupRes = await processManager.cleanupRequest(entry, { terminalOutcome });
+    metrics.finish({
+      cancelled: entry.cancelled || terminalOutcome === 'already_cancelled',
+      cleanupDurationMs: cleanupRes?.durationMs ?? null,
+    });
     releaseSlot();
   }
 }
