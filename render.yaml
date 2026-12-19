@@ -23,9 +23,19 @@ services:
           - key: MAX_CONCURRENT_DOWNLOADS
             value: "3"
           - key: DOWNLOAD_TIMEOUT_MS
-            value: "600000"
+            value: "3600000"
+          - key: INACTIVITY_TIMEOUT_MS
+            value: "180000"
           - key: MAX_DOWNLOAD_FILESIZE
             value: "2G"
+          - key: DEFAULT_DOWNLOAD_MODE
+            value: fastest
+          - key: DEFAULT_COMPATIBILITY_MODE
+            value: original
+          - key: ALLOW_SOFTWARE_TRANSCODING
+            value: "false"
+          - key: MIN_FREE_DISK_SPACE_MB
+            value: "512"
           - key: LOG_LEVEL
             value: info
           - key: ALLOWED_ORIGINS

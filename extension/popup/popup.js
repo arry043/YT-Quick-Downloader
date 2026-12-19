@@ -25,6 +25,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         conversionQuality: document.getElementById("conversion-quality"),
         hardwareAccel: document.getElementById("hardware-accel"),
         deliveryMode: document.getElementById("delivery-mode"),
+        apiKey: document.getElementById("api-key"),
         backendUrl: document.getElementById("backend-url"),
         saveSettingsBtn: document.getElementById("save-settings-btn"),
         clearHistoryBtn: document.getElementById("clear-history-btn"),
@@ -41,7 +42,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (response?.settings) {
             els.preferredQuality.value = response.settings.preferredQuality || "1080p";
             if (els.compatibilityMode) {
-                els.compatibilityMode.value = response.settings.compatibilityMode || "auto";
+                const mode = response.settings.compatibilityMode || "original";
+                els.compatibilityMode.value = (mode === "apple" || mode === "universal") ? "compatible" : mode;
             }
             if (els.performanceMode) {
                 els.performanceMode.value = response.settings.performanceMode || "auto";
@@ -54,6 +56,9 @@ document.addEventListener("DOMContentLoaded", async () => {
             }
             if (els.deliveryMode) {
                 els.deliveryMode.value = response.settings.deliveryMode || "auto";
+            }
+            if (els.apiKey) {
+                els.apiKey.value = response.settings.apiKey || "";
             }
             els.backendUrl.value = response.settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL;
         }
@@ -187,6 +192,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             conversionQuality: els.conversionQuality ? els.conversionQuality.value : "balanced",
             hardwareAcceleration: els.hardwareAccel ? els.hardwareAccel.value : "auto",
             deliveryMode: els.deliveryMode ? els.deliveryMode.value : "auto",
+            apiKey: els.apiKey ? els.apiKey.value.trim() : "",
             backendUrl: els.backendUrl.value.trim(),
         };
         try {
@@ -279,7 +285,13 @@ document.addEventListener("DOMContentLoaded", async () => {
             speed: live.speedBps ?? item.speed,
             eta: live.etaSeconds ?? item.eta,
             stage: live.stage || item.stage || "",
+            deliveryMode: live.deliveryMode || item.deliveryMode || "",
             encoder: live.encoder || item.encoder || "",
+            hardwareAccelerated: Boolean(live.hardwareAccelerated ?? item.hardwareAccelerated),
+            sourceBytesReceived: live.sourceBytesReceived ?? item.sourceBytesReceived ?? 0,
+            sourceTotalBytes: live.sourceTotalBytes ?? item.sourceTotalBytes ?? 0,
+            sourceSpeedBps: live.sourceSpeedBps ?? item.sourceSpeedBps ?? 0,
+            sourceProgressPct: live.sourceProgressPct ?? item.sourceProgressPct ?? null,
             encodingProgress: live.encodingProgress ?? live.progress ?? null,
             encodingSpeed: live.encodingSpeed ?? live.speedMultiplier ?? null,
             conversionEtaSeconds: live.conversionEtaSeconds ?? null,
@@ -369,13 +381,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             } else if (item.stage === "converting" && item.encodingProgress !== null && item.encodingProgress !== undefined) {
                 const parts = [
                     item.quality || "—",
-                    item.encoder && item.encoder !== "copy" ? item.encoder : "Converting",
-                    `${formatFileSize(bytesReceived)} received`,
-                    item.encodingSpeed ? `${Number(item.encodingSpeed).toFixed(2)}x` : null,
+                    item.hardwareAccelerated ? "Optimizing (HW)" : "Optimizing video",
+                    bytesReceived > 0 ? `${formatFileSize(bytesReceived)} received` : null,
                     item.speed > 0 ? formatSpeed(item.speed) : null,
                 ].filter(Boolean);
                 metaText = parts.join(" • ");
-                statusLabel = `Conv ${Math.round(item.encodingProgress)}%`;
+                statusLabel = `${Math.round(item.encodingProgress)}%`;
                 barWidth = Math.min(100, Math.max(0, Number(item.encodingProgress)));
             } else if (hasKnownSize && progress !== null) {
                 const parts = [

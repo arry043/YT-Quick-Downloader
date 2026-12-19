@@ -18,7 +18,12 @@ const processManager = require('./services/process-manager.service');
 const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const trustProxyRaw = process.env.TRUST_PROXY;
-app.set('trust proxy', trustProxyRaw !== undefined ? (parseInt(trustProxyRaw, 10) || trustProxyRaw) : 1);
+const parsedTrustProxy = trustProxyRaw === undefined
+  ? 1
+  : (trustProxyRaw === 'false' || trustProxyRaw === '0')
+    ? 0
+    : (trustProxyRaw === 'true' ? true : (Number.isFinite(Number(trustProxyRaw)) ? Number(trustProxyRaw) : trustProxyRaw));
+app.set('trust proxy', parsedTrustProxy);
 
 // ── Security ──
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
@@ -78,6 +83,10 @@ if (require.main === module) {
       logger.warn('⚠️  API_KEY is not set in production. Set API_KEY to prevent unauthorized public access.');
     }
   });
+  // Disable Node's 5-minute default requestTimeout so long 4K buffered transcodes are governed
+  // by downloadService's progress-aware inactivity timeout instead of dropping idle HTTP sockets.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60000;
 
   // ── Graceful Shutdown ──
   async function shutdown(signal) {

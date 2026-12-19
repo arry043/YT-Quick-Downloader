@@ -46,7 +46,8 @@ function checkFreeDiskSpace(dirPath) {
 }
 
 function createTempDir(entry) {
-  const baseDir = processManager.getDownloadBaseDir();
+  const customBufDir = (process.env.TRANSCODE_BUFFER_DIR || '').trim();
+  const baseDir = customBufDir ? path.resolve(customBufDir) : processManager.getDownloadBaseDir();
   fs.mkdirSync(baseDir, { recursive: true });
   checkFreeDiskSpace(baseDir);
   const id = crypto.randomBytes(8).toString('hex');
@@ -123,13 +124,14 @@ async function runFfmpegEncode({
   videoArgs,
   audioArgs,
   useFaststart,
-  useHwDecode,
+  hwDecArgs = [],
   totalDurationSec,
   entry,
   procPlan,
+  metrics = null,
+  onActivity = null,
 }) {
   const movflagsArgs = useFaststart ? ['-movflags', '+faststart'] : [];
-  const hwDecArgs = useHwDecode && process.platform === 'darwin' ? ['-hwaccel', 'videotoolbox'] : [];
   const inputArgs = audioPath
     ? [...hwDecArgs, '-i', videoPath, '-i', audioPath, '-map', '0:v:0', '-map', '1:a:0']
     : [...hwDecArgs, '-i', videoPath, '-map', '0:v:0', '-map', '0:a:0?'];
@@ -156,24 +158,42 @@ async function runFfmpegEncode({
   const stderr = processManager.createBoundedStderr(4096);
   ffmpegProc.stderr.on('data', (chunk) => stderr.append(chunk));
 
+  let lastReportedSize = 0;
   const progressPipe = ffmpegProc.stdio[3];
   if (progressPipe) {
-    let buf = '';
+    let lineBuf = '';
+    let blockLines = [];
     progressPipe.on('data', (chunk) => {
-      buf += chunk.toString();
-      if (buf.includes('progress=')) {
-        const parsed = parseProgressBlock(buf, totalDurationSec);
-        buf = '';
-        processManager.updateRequestProgress(entry.requestId, {
-          stage: 'converting',
-          deliveryMode: 'buffered-transcode',
-          sourceCodec: procPlan.sourceVideoCodec || '',
-          outputCodec: procPlan.outputVideoCodec || '',
-          encoder: procPlan.encoder || 'copy',
-          hardwareAccelerated: Boolean(procPlan.hardwareAccelerated),
-          totalDurationSec,
-          ...parsed,
-        });
+      if (typeof onActivity === 'function') onActivity();
+      lineBuf += chunk.toString();
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        blockLines.push(line);
+        if (line.startsWith('progress=')) {
+          const blockText = blockLines.join('\n');
+          blockLines = [];
+          const sizeMatch = blockText.match(/total_size=(\d+)/);
+          if (sizeMatch && metrics) {
+            const totalSz = Number(sizeMatch[1]);
+            if (totalSz > lastReportedSize) {
+              metrics.addFfmpegOutputBytes(totalSz - lastReportedSize);
+              lastReportedSize = totalSz;
+            }
+          }
+          const parsed = parseProgressBlock(blockText, totalDurationSec);
+          processManager.updateRequestProgress(entry.requestId, {
+            stage: 'converting',
+            deliveryMode: 'buffered-transcode',
+            sourceCodec: procPlan.sourceVideoCodec || '',
+            outputCodec: procPlan.outputVideoCodec || '',
+            encoder: procPlan.encoder || 'copy',
+            hardwareAccelerated: Boolean(procPlan.hardwareAccelerated),
+            totalDurationSec,
+            ...parsed,
+          });
+        }
       }
     });
   }
@@ -220,6 +240,7 @@ async function executeBufferedTranscode({
   onFirstByte,
   performanceMode = 'auto',
   metrics = null,
+  onActivity = null,
 }) {
   const procPlan = plan.processingPlan || {};
   const isTranscode = procPlan.videoAction === 'transcode';
@@ -282,6 +303,7 @@ async function executeBufferedTranscode({
     let lastProgressReportMs = 0;
     const onSourceBytes = (delta) => {
       totalSourceReceived += delta;
+      if (typeof onActivity === 'function') onActivity();
       const now = Date.now();
       if (now - lastProgressReportMs >= 400) {
         lastProgressReportMs = now;
@@ -340,7 +362,15 @@ async function executeBufferedTranscode({
       : ['-c:a', 'copy'];
     const useFaststart = outExt === 'mp4' && String(process.env.ENABLE_FASTSTART || 'true').toLowerCase() !== 'false';
 
+    const caps = procPlan.hardwareAccelerated ? await hardwareAccel.detectCapabilities().catch(() => null) : null;
+    const hwDecArgs = procPlan.hardwareAccelerated
+      ? hardwareAccel.selectHwDecodeArgs(procPlan.sourceVideoCodec, caps)
+      : [];
+
     logger.info(`[buffered-transcode] Encoding (${procPlan.encoder || 'copy'}) from local buffer (${totalSourceReceived} bytes) for ${filename}`);
+    if (metrics && typeof metrics.setLocalStage === 'function') {
+      metrics.setLocalStage('converting');
+    }
 
     try {
       await runFfmpegEncode({
@@ -350,16 +380,47 @@ async function executeBufferedTranscode({
         videoArgs,
         audioArgs,
         useFaststart,
-        useHwDecode: Boolean(procPlan.hardwareAccelerated && procPlan.sourceVideoCodec !== 'vp9' && procPlan.sourceVideoCodec !== 'av1'),
+        hwDecArgs,
         totalDurationSec,
         entry,
         procPlan,
+        metrics,
+        onActivity,
       });
     } catch (encErr) {
-      if (isTranscode && procPlan.hardwareAccelerated && !entry.cancelled) {
-        hardwareAccel.invalidateCapabilitiesCache();
+      if (hwDecArgs.length > 0 && !entry.cancelled && !entry.controller.signal.aborted) {
+        logger.warn(`[buffered-transcode] Hardware decode failed for ${procPlan.sourceVideoCodec}; retrying with software decode + ${procPlan.encoder || 'encoder'}`);
+        try {
+          await runFfmpegEncode({
+            videoPath: srcVideoPath,
+            audioPath: srcAudioPath,
+            outPath,
+            videoArgs,
+            audioArgs,
+            useFaststart,
+            hwDecArgs: [],
+            totalDurationSec,
+            entry,
+            procPlan,
+            metrics,
+            onActivity,
+          });
+        } catch (retryErr) {
+          if (isTranscode && procPlan.hardwareAccelerated && !entry.cancelled) {
+            hardwareAccel.invalidateCapabilitiesCache();
+          }
+          throw retryErr;
+        }
+      } else {
+        if (isTranscode && procPlan.hardwareAccelerated && !entry.cancelled) {
+          hardwareAccel.invalidateCapabilitiesCache();
+        }
+        throw encErr;
       }
-      throw encErr;
+    } finally {
+      if (metrics && typeof metrics.setLocalStage === 'function') {
+        metrics.setLocalStage(null);
+      }
     }
 
     // Remove intermediate source files immediately to free disk space
@@ -388,6 +449,9 @@ async function executeBufferedTranscode({
 
     const readStream = fs.createReadStream(outPath, { highWaterMark: 512 * 1024 });
     entry.addStream(readStream);
+    readStream.on('data', () => {
+      if (typeof onActivity === 'function') onActivity();
+    });
     readStream.once('data', () => {
       if (metrics) metrics.markFirstOutputByte();
       if (onFirstByte) onFirstByte();

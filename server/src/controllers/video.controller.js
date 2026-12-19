@@ -171,10 +171,14 @@ async function downloadVideo(req, res, next) {
     const safeFormatId = formatId ? sanitizeFormatId(String(formatId)) : null;
     const safeQuality = typeof quality === 'string' ? quality.slice(0, 40) : '';
     const safeMode = typeof mode === 'string' ? mode.slice(0, 20) : '';
-    const safeCompatMode = validateMode(compatibilityMode);
-    const safeConvQuality = validateConversionQuality(conversionQuality);
-    const safeDeliveryMode = validateDeliveryPreference(deliveryMode);
-    const safeHwAccel = validateHardwarePreference(hardwareAcceleration);
+    const defaultMode = process.env.DEFAULT_COMPATIBILITY_MODE || process.env.DEFAULT_DOWNLOAD_MODE || 'original';
+    const defaultConvQuality = process.env.DEFAULT_CONVERSION_QUALITY || 'balanced';
+    const defaultDelivery = process.env.DEFAULT_DELIVERY_MODE || 'auto';
+    const defaultHw = process.env.HARDWARE_ACCELERATION || 'auto';
+    const safeCompatMode = validateMode(compatibilityMode || defaultMode, validateMode(defaultMode, 'original'));
+    const safeConvQuality = validateConversionQuality(conversionQuality || defaultConvQuality);
+    const safeDeliveryMode = validateDeliveryPreference(deliveryMode || defaultDelivery);
+    const safeHwAccel = validateHardwarePreference(hardwareAcceleration || defaultHw);
 
     if (formatId && !safeFormatId) {
       return res.status(400).json({ error: 'Invalid formatId parameter.' });
@@ -282,9 +286,10 @@ async function getFilesize(req, res, next) {
 async function estimateDownload(req, res, next) {
   try {
     const body = req.body || {};
-    const compatibilityMode = validateMode(body.compatibilityMode || 'auto');
-    const deliveryPreference = validateDeliveryPreference(body.deliveryPreference || 'auto');
-    const hardwarePreference = validateHardwarePreference(body.hardwarePreference || 'auto');
+    const defaultMode = process.env.DEFAULT_COMPATIBILITY_MODE || process.env.DEFAULT_DOWNLOAD_MODE || 'original';
+    const compatibilityMode = validateMode(body.compatibilityMode || defaultMode, validateMode(defaultMode, 'original'));
+    const deliveryPreference = validateDeliveryPreference(body.deliveryPreference || process.env.DEFAULT_DELIVERY_MODE || 'auto');
+    const hardwarePreference = validateHardwarePreference(body.hardwarePreference || process.env.HARDWARE_ACCELERATION || 'auto');
     const durationSec = Math.max(0, Number(body.durationSec) || 0);
     const sourceSizeBytes = Math.max(0, Number(body.sourceSizeBytes) || 0);
     const height = Math.max(0, Number(body.height) || 1080);
@@ -300,24 +305,23 @@ async function estimateDownload(req, res, next) {
       (compatibilityMode === 'auto' && ['vp9', 'av1', 'av01'].includes(sourceVideoCodec));
 
     const targetCodec =
-      compatibilityMode === 'universal'
+      compatibilityMode === 'universal' || compatibilityMode === 'editing'
         ? 'h264'
-        : compatibilityMode === 'editing'
-          ? 'prores'
-          : 'hevc';
+        : 'hevc';
 
-    const encoder =
-      hardwarePreference !== 'software' && caps.platform === 'darwin'
-        ? targetCodec === 'h264'
-          ? 'h264_videotoolbox'
-          : targetCodec === 'prores'
-            ? 'prores_videotoolbox'
-            : 'hevc_videotoolbox'
-        : targetCodec === 'h264'
-          ? 'libx264'
-          : 'libx265';
-
-    const hardwareAccelerated = encoder.includes('videotoolbox') || encoder.includes('nvenc') || encoder.includes('qsv') || encoder.includes('vaapi');
+    let encoder = targetCodec === 'h264' ? 'libx264' : 'libx265';
+    let hardwareAccelerated = false;
+    if (needsTranscode) {
+      const selected = hardwareAccel.selectEncoder({
+        targetCodec,
+        hwPreference: hardwarePreference,
+        capabilities: caps,
+      });
+      if (selected) {
+        encoder = selected.encoder;
+        hardwareAccelerated = selected.hardwareAccelerated;
+      }
+    }
 
     const processingPlan = {
       videoAction: needsTranscode ? 'transcode' : 'copy',

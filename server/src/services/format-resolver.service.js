@@ -66,13 +66,27 @@ function pickVideoFormat(formats, { formatId, quality } = {}) {
 
   if (videoFormats.length === 0) return null;
 
+  const codecRank = (vcodec) => {
+    const c = String(vcodec || '').toLowerCase();
+    if (c.startsWith('avc1') || c.startsWith('avc3') || c.includes('h264')) return 4;
+    if (c.startsWith('hvc1') || c.startsWith('hev1') || c.includes('hevc')) return 3;
+    if (c.startsWith('vp09') || c.startsWith('vp9')) return 2;
+    if (c.startsWith('av01') || c.includes('av1')) return 1;
+    return 0;
+  };
+
   videoFormats.sort((a, b) => {
     const hDiff = (b.height || 0) - (a.height || 0);
     if (hDiff !== 0) return hDiff;
-    // Prefer combined format at same height if available, else higher tbr
+    // Prefer combined format at same height if available
     const aCombined = a.acodec && a.acodec !== 'none' ? 1 : 0;
     const bCombined = b.acodec && b.acodec !== 'none' ? 1 : 0;
     if (aCombined !== bCombined) return bCombined - aCombined;
+    // Prefer higher FPS tier if available, then lower decode-cost codec (H.264 > HEVC > VP9 > AV1)
+    const fpsDiff = (b.fps || 0) - (a.fps || 0);
+    if (Math.abs(fpsDiff) >= 15) return fpsDiff;
+    const cDiff = codecRank(b.vcodec) - codecRank(a.vcodec);
+    if (cDiff !== 0) return cDiff;
     return (b.tbr || 0) - (a.tbr || 0);
   });
 

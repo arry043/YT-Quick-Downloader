@@ -64,16 +64,29 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
   }
 
   const timeoutMs = getDownloadTimeoutMs();
+  const inactivityMs = Math.max(30000, parseInt(process.env.INACTIVITY_TIMEOUT_MS, 10) || 180000);
   const maxBytes = getMaxDownloadBytes();
   const tStart = Date.now();
   let tFirstByte = null;
 
   const timeoutTimer = setTimeout(() => {
     if (!entry.controller.signal.aborted) {
-      logger.warn(`Download timed out after ${Math.round(timeoutMs / 1000)}s: request=${entry.requestId}`);
+      logger.warn(`Download exceeded max safety duration (${Math.round(timeoutMs / 1000)}s): request=${entry.requestId}`);
       entry.controller.abort(new Error(`Download timed out after ${Math.round(timeoutMs / 1000)}s`));
     }
   }, timeoutMs);
+
+  let inactivityTimer = null;
+  const touchActivity = () => {
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    inactivityTimer = setTimeout(() => {
+      if (!entry.controller.signal.aborted) {
+        logger.warn(`Download stalled (no progress for ${Math.round(inactivityMs / 1000)}s): request=${entry.requestId}`);
+        entry.controller.abort(new Error(`Download stalled after ${Math.round(inactivityMs / 1000)}s of inactivity`));
+      }
+    }, inactivityMs);
+  };
+  touchActivity();
 
   const onResClose = () => {
     if (!res.writableEnded && !entry.cancelled) {
@@ -141,6 +154,7 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
       onFirstByte,
       performanceMode,
       metrics,
+      onActivity: touchActivity,
     };
 
     try {
@@ -195,6 +209,7 @@ async function streamDownload(videoId, options, res, videoInfo = {}, context = {
     throw err;
   } finally {
     clearTimeout(timeoutTimer);
+    if (inactivityTimer) clearTimeout(inactivityTimer);
     res.removeListener('close', onResClose);
     metrics.beginCleanup(entry.cancelled || terminalOutcome === 'already_cancelled');
     const cleanupRes = await processManager.cleanupRequest(entry, { terminalOutcome });

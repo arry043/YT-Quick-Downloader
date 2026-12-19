@@ -59,17 +59,16 @@
         </select>
       </div>
       <div class="setting-row">
-        <label for="compatibility-mode">Compatibility</label>
+        <label for="compatibility-mode">Download Mode</label>
         <select id="compatibility-mode">
-          <option value="auto" selected>Smart Auto (Recommended)</option>
-          <option value="original">Original Quality (Fastest)</option>
-          <option value="universal">Universal (H.264)</option>
-          <option value="apple">Apple Optimized (HEVC)</option>
+          <option value="original" selected>Fastest Original (Recommended)</option>
+          <option value="auto">Smart Auto</option>
+          <option value="compatible">Compatible MP4</option>
           <option value="editing">Editing Friendly</option>
         </select>
       </div>
       <div class="setting-row">
-        <label for="performance-mode">Download Mode</label>
+        <label for="performance-mode">Speed Mode</label>
         <select id="performance-mode">
           <option value="auto" selected>Auto (Recommended)</option>
           <option value="standard">Standard</option>
@@ -102,6 +101,10 @@
             <option value="live">Live Streaming</option>
             <option value="finalized">Finalized MP4</option>
           </select>
+        </div>
+        <div class="setting-row">
+          <label for="api-key">API Key (Optional)</label>
+          <input type="password" id="api-key" placeholder="Leave blank if unset" autocomplete="off">
         </div>
       </details>
       <div class="setting-row">

@@ -20,6 +20,20 @@ function getFfmpegPath() {
   return process.env.FFMPEG_PATH || 'ffmpeg';
 }
 
+async function listAvailableHwaccels() {
+  try {
+    const { stdout } = await execFileAsync(getFfmpegPath(), ['-hide_banner', '-hwaccels'], {
+      timeout: 5000,
+    });
+    return stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim().toLowerCase())
+      .filter((line) => line && !line.startsWith('hardware acceleration'));
+  } catch {
+    return [];
+  }
+}
+
 async function listAvailableEncoders() {
   const { stdout } = await execFileAsync(getFfmpegPath(), ['-hide_banner', '-encoders'], {
     timeout: 5000,
@@ -106,6 +120,7 @@ async function detectCapabilities({ forceRefresh = false } = {}) {
     hevc: { available: false, encoder: null, hardware: false },
     h264: { available: false, encoder: null, hardware: false },
     encoders: {},
+    hwaccels: await listAvailableHwaccels(),
   };
 
   for (const family of ['hevc', 'h264']) {
@@ -162,10 +177,22 @@ function selectEncoder({ targetCodec, hwPreference = 'auto', capabilities }) {
   return null;
 }
 
+function selectHwDecodeArgs(sourceVideoCodec, capabilities) {
+  const hwaccels = capabilities?.hwaccels || [];
+  if (process.platform === 'darwin' && hwaccels.includes('videotoolbox')) {
+    return ['-hwaccel', 'videotoolbox'];
+  }
+  if (hwaccels.includes('cuda')) return ['-hwaccel', 'cuda'];
+  if (hwaccels.includes('qsv')) return ['-hwaccel', 'qsv'];
+  if (hwaccels.includes('d3d11va')) return ['-hwaccel', 'd3d11va'];
+  return [];
+}
+
 module.exports = {
   detectCapabilities,
   invalidateCapabilitiesCache,
   selectEncoder,
+  selectHwDecodeArgs,
   smokeTestEncoder,
   isHardwareEncoderName,
 };

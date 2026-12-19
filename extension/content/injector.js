@@ -464,9 +464,9 @@ const YTQD_Injector = (() => {
         const fpsLabel = format.fps ? `${Math.round(format.fps)} FPS` : "";
         const hdrLabel = format.dynamicRange && format.dynamicRange !== "SDR" ? format.dynamicRange : "";
         const compatLabel = format.type === "video" && format.compatibility === "compatible"
-            ? "Fast"
+            ? "COMPATIBLE"
             : format.type === "video" && format.compatibility === "conversion_recommended"
-              ? "VP9/AV1"
+              ? "ORIGINAL"
               : "";
 
         item.innerHTML = `
@@ -968,8 +968,15 @@ const YTQD_Injector = (() => {
             state: raw.state || "in_progress",
             status: raw.status || "",
             stage: raw.stage || "",
+            deliveryMode: raw.deliveryMode || "",
             encoder: raw.encoder || "",
             hardwareAccelerated: Boolean(raw.hardwareAccelerated),
+            sourceBytesReceived: Math.max(0, toNumber(raw.sourceBytesReceived, 0)),
+            sourceTotalBytes: Math.max(0, toNumber(raw.sourceTotalBytes, 0)),
+            sourceSpeedBps: Math.max(0, toNumber(raw.sourceSpeedBps, 0)),
+            sourceProgressPct: raw.sourceProgressPct !== null && raw.sourceProgressPct !== undefined
+                ? toNumber(raw.sourceProgressPct, null)
+                : null,
             encodingProgress: raw.encodingProgress ?? null,
             encodingSpeed: raw.encodingSpeed ?? null,
             speedMultiplier: raw.speedMultiplier ?? null,
@@ -1136,24 +1143,25 @@ const YTQD_Injector = (() => {
         if (isPending && d.stage === "downloading_source") {
             const pct = d.sourceProgressPct !== null && d.sourceProgressPct !== undefined
                 ? `${Math.round(d.sourceProgressPct)}%`
-                : "Source";
-            percentText = `Source ${pct}`;
+                : "Fetching";
+            percentText = pct;
             sizeText = d.sourceTotalBytes > 0
-                ? `Fetching source • ${formatFileSize(d.sourceBytesReceived || 0)} / ${formatFileSize(d.sourceTotalBytes)}`
-                : `Fetching source • ${formatFileSize(d.sourceBytesReceived || 0)}`;
+                ? `Downloading source • ${formatFileSize(d.sourceBytesReceived || 0)} / ${formatFileSize(d.sourceTotalBytes)}`
+                : `Downloading source • ${formatFileSize(d.sourceBytesReceived || 0)}`;
             speedText = d.sourceSpeedBps > 0 ? formatSpeed(d.sourceSpeedBps) : "";
-            etaText = d.etaSeconds !== null ? `${formatEta(d.etaSeconds)} remaining` : "";
+            etaText = d.etaSeconds !== null && d.etaSeconds > 0 ? `${formatEta(d.etaSeconds)} remaining` : "Estimating time remaining…";
             isIndeterminate = d.sourceProgressPct === null || d.sourceProgressPct === undefined;
             barWidth = !isIndeterminate ? d.sourceProgressPct : 100;
         } else if (isPending && (d.stage === "converting" || d.stage === "muxing" || d.stage === "finalizing")) {
             const pct = d.progress !== null ? `${Math.round(d.progress)}%` : null;
-            percentText = pct || (d.stage === "finalizing" ? "Finalizing" : "Converting");
-            const optLabel = d.hardwareAccelerated ? "Optimizing (HW)" : "Converting";
-            sizeText = d.encoder && d.encoder !== "copy"
-                ? `${d.stage === "finalizing" ? "Finalizing MP4" : optLabel} (${d.encoder})`
-                : (d.stage === "finalizing" ? "Finalizing MP4…" : "Muxing media…");
-            speedText = d.speedMultiplier ? `${d.speedMultiplier.toFixed(2)}x` : "";
-            etaText = d.etaSeconds !== null ? `${formatEta(d.etaSeconds)} remaining` : "";
+            percentText = pct || (d.stage === "finalizing" ? "Finalizing" : "Preparing");
+            sizeText = d.stage === "finalizing"
+                ? "Finalizing MP4…"
+                : d.stage === "muxing"
+                  ? "Muxing media…"
+                  : (d.hardwareAccelerated ? "Optimizing video (HW)…" : "Optimizing video…");
+            speedText = "";
+            etaText = d.etaSeconds !== null && d.etaSeconds > 0 ? `${formatEta(d.etaSeconds)} remaining` : "Estimating time remaining…";
             isIndeterminate = d.progress === null;
             barWidth = d.progress !== null ? d.progress : 100;
         } else if (!isPending && isPaused) {
@@ -1165,13 +1173,12 @@ const YTQD_Injector = (() => {
             isIndeterminate = false;
             barWidth = hasKnownSize && d.progress !== null ? d.progress : 0;
         } else if (!isPending && d.stage === "converting" && d.encodingProgress !== null) {
-            percentText = `Conv ${Math.round(d.encodingProgress)}%`;
-            const encLabel = d.encoder && d.encoder !== "copy" ? d.encoder : "Converting";
-            sizeText = `${encLabel} • ${formatFileSize(d.bytesReceived)} received`;
-            const convSpeed = d.encodingSpeed ? `${d.encodingSpeed.toFixed(2)}x` : "";
-            const netSpeed = d.speedBps > 0 ? formatSpeed(d.speedBps) : "";
-            speedText = [convSpeed, netSpeed].filter(Boolean).join(" • ");
-            etaText = d.conversionEtaSeconds !== null ? `${formatEta(d.conversionEtaSeconds)} remaining` : "";
+            percentText = `${Math.round(d.encodingProgress)}%`;
+            sizeText = `Optimizing video • ${formatFileSize(d.bytesReceived)} received`;
+            speedText = d.speedBps > 0 ? formatSpeed(d.speedBps) : "";
+            etaText = d.conversionEtaSeconds !== null && d.conversionEtaSeconds > 0
+                ? `${formatEta(d.conversionEtaSeconds)} remaining`
+                : "Estimating time remaining…";
             isIndeterminate = false;
             barWidth = d.encodingProgress;
         } else if (!isPending && hasKnownSize && d.progress !== null) {

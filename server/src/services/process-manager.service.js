@@ -262,12 +262,14 @@ function registerRequest(requestId, { videoId, ownerToken, cancelToken } = {}) {
 
   if (requestId && cancelledTombstones.has(requestId)) {
     const tombstone = cancelledTombstones.get(requestId);
-    cancelledTombstones.delete(requestId);
-    const err = new Error('Download was cancelled before startup.');
-    err.statusCode = 499;
-    err.isCancelled = true;
-    err.expose = true;
-    if (!tombstone.ownerHash || tombstone.ownerHash === hashOwnerToken(ownerToken)) {
+    const ownerMatches = !tombstone.ownerHash || tombstone.ownerHash === hashOwnerToken(ownerToken);
+    const cancelMatches = Boolean(tombstone.cancelTokenHash && cancelToken && tombstone.cancelTokenHash === hashCancelToken(cancelToken));
+    if (ownerMatches || cancelMatches) {
+      cancelledTombstones.delete(requestId);
+      const err = new Error('Download was cancelled before startup.');
+      err.statusCode = 499;
+      err.isCancelled = true;
+      err.expose = true;
       throw err;
     }
   }
@@ -284,6 +286,7 @@ function registerRequest(requestId, { videoId, ownerToken, cancelToken } = {}) {
     if (oldestKey) {
       const oldest = activeRequests.get(oldestKey);
       if (oldest && Date.now() - oldest.createdAt > 30 * 60 * 1000) {
+        cleanupRequest(oldest, { terminalOutcome: 'already_failed' }).catch(() => {});
         activeRequests.delete(oldestKey);
       }
     }
@@ -438,6 +441,7 @@ async function cancelRequest(requestId, { ownerToken, cancelToken } = {}) {
     // Store tombstone in case the download request arrives slightly after cancel
     cancelledTombstones.set(requestId, {
       ownerHash: callerOwnerHash,
+      cancelTokenHash: callerCancelHash,
       createdAt: Date.now(),
     });
     return {
@@ -555,6 +559,14 @@ function getRequestProgress(requestId, { ownerToken, cancelToken } = {}) {
 
   const terminal = terminalRequests.get(requestId);
   if (terminal) {
+    const ownerMatches = terminal.ownerHash === callerOwnerHash;
+    const cancelMatches = Boolean(terminal.cancelTokenHash && callerCancelHash && terminal.cancelTokenHash === callerCancelHash);
+    if (!ownerMatches && !cancelMatches) {
+      const err = new Error('Forbidden');
+      err.statusCode = 403;
+      err.expose = true;
+      throw err;
+    }
     return { stage: terminal.outcome === 'already_completed' ? 'completed' : terminal.outcome === 'already_failed' ? 'failed' : 'cancelled' };
   }
   return null;

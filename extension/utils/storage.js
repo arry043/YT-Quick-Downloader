@@ -7,10 +7,24 @@
 /* global chrome, globalThis, YTQD_CONSTANTS */
 
 let _historyWriteChain = Promise.resolve();
+let _activeWriteChain = Promise.resolve();
+let _settingsWriteChain = Promise.resolve();
 
 function serializeHistoryOp(fn) {
   const next = _historyWriteChain.then(fn, fn);
   _historyWriteChain = next.catch(() => {});
+  return next;
+}
+
+function serializeActiveOp(fn) {
+  const next = _activeWriteChain.then(fn, fn);
+  _activeWriteChain = next.catch(() => {});
+  return next;
+}
+
+function serializeSettingsOp(fn) {
+  const next = _settingsWriteChain.then(fn, fn);
+  _settingsWriteChain = next.catch(() => {});
   return next;
 }
 
@@ -230,7 +244,7 @@ const YTQD_Storage = {
       preferredQuality: '1080p',
       preferredFormat: 'mp4',
       performanceMode: 'auto',
-      compatibilityMode: 'auto',
+      compatibilityMode: 'original',
       conversionQuality: 'balanced',
       hardwareAcceleration: 'auto',
       deliveryMode: 'auto',
@@ -243,9 +257,11 @@ const YTQD_Storage = {
   },
 
   async updateSettings(updates) {
-    const current = await this.getSettings();
-    await this.set({
-      ytqd_settings: { ...current, ...updates },
+    return serializeSettingsOp(async () => {
+      const current = await this.getSettings();
+      await this.set({
+        ytqd_settings: { ...current, ...updates },
+      });
     });
   },
 
@@ -264,15 +280,29 @@ const YTQD_Storage = {
   },
 
   async addActiveDownload(downloadId, info) {
-    const active = await this.getActiveDownloads();
-    active[downloadId] = { ...sanitizeHistoryPatch(info), startTime: info.startTime || Date.now() };
-    await this.set({ ytqd_active: active });
+    return serializeActiveOp(async () => {
+      const active = await this.getActiveDownloads();
+      active[downloadId] = { ...sanitizeHistoryPatch(info), startTime: info.startTime || Date.now() };
+      await this.set({ ytqd_active: active });
+    });
+  },
+
+  async updateActiveDownload(downloadId, patch) {
+    return serializeActiveOp(async () => {
+      const active = await this.getActiveDownloads();
+      const existing = active[downloadId];
+      if (!existing) return;
+      active[downloadId] = { ...existing, ...sanitizeHistoryPatch(patch) };
+      await this.set({ ytqd_active: active });
+    });
   },
 
   async removeActiveDownload(downloadId) {
-    const active = await this.getActiveDownloads();
-    delete active[downloadId];
-    await this.set({ ytqd_active: active });
+    return serializeActiveOp(async () => {
+      const active = await this.getActiveDownloads();
+      delete active[downloadId];
+      await this.set({ ytqd_active: active });
+    });
   },
 };
 

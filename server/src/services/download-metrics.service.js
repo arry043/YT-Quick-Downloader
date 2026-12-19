@@ -195,6 +195,10 @@ class DownloadMetrics {
   /**
    * Evidence-based bottleneck classification with startup warm-up and hysteresis.
    */
+  setLocalStage(stage) {
+    this.localStage = stage || null;
+  }
+
   classifyBottleneck({
     elapsedMs,
     netTotalBps,
@@ -225,6 +229,20 @@ class DownloadMetrics {
     }
 
     if ([netTotalBps, ffInBps, ffOutBps, httpOutBps].every(rate => rate === 0)) {
+      if (this.localStage === 'converting') {
+        return {
+          classification: 'ffmpeg-processing',
+          confidence: 'high',
+          reason: 'Local FFmpeg transcoding active on buffered media',
+        };
+      }
+      if (this.localStage === 'finalizing' || this.localStage === 'validating') {
+        return {
+          classification: 'finalization',
+          confidence: 'high',
+          reason: `Local MP4 ${this.localStage} in progress`,
+        };
+      }
       return { classification: 'idle', confidence: 'high', reason: 'No media transferred this interval' };
     }
 

@@ -33,10 +33,14 @@ const lastStorageCheckpointByClientId = new Map();
 const cancelledClientIds = new Set();
 const cancelledAttemptIds = new Set();
 const boundDownloadIds = new Set();
+const completingDownloadIds = new Set();
+let sessionMapsLoaded = false;
 
 // ── Session-backed State Helpers ──
 
-async function loadSessionMaps() {
+async function loadSessionMaps({ force = false } = {}) {
+  if (sessionMapsLoaded && !force) return;
+  sessionMapsLoaded = true;
   if (!chrome.storage?.session) return;
   try {
     const result = await chrome.storage.session.get([SESSION_PENDING_KEY, SESSION_ACTIVE_META_KEY]);
@@ -139,7 +143,7 @@ async function getApiConfig() {
     base: (settings.backendUrl || YTQD_CONSTANTS.API_BASE_URL).replace(/\/+$/, ''),
     apiKey: (settings.apiKey || '').trim(),
     performanceMode: settings.performanceMode || 'auto',
-    compatibilityMode: settings.compatibilityMode || 'auto',
+    compatibilityMode: settings.compatibilityMode || 'original',
     conversionQuality: settings.conversionQuality || 'balanced',
     hardwareAcceleration: settings.hardwareAcceleration || 'auto',
     deliveryMode: settings.deliveryMode || 'auto',
@@ -410,6 +414,7 @@ async function handleGetActiveDownloads() {
         progress.conversionEtaSeconds = serverProg.etaSeconds ?? null;
         if (serverProg.stage === 'completed' || serverProg.stage === 'downloading') {
           meta.conversionDone = true;
+          saveActiveMetaMap().catch(() => {});
         }
       }
     }
@@ -499,60 +504,69 @@ async function handleGetActiveDownloads() {
 // ── Lifecycle State Transitions ──
 
 async function handleDownloadCompleted(downloadId, info, item) {
-  const progress = buildDownloadProgress(downloadId, info, item);
-  const finalSize = progress.totalBytes || progress.bytesReceived;
+  if (completingDownloadIds.has(downloadId)) return;
+  completingDownloadIds.add(downloadId);
+  try {
+    const progress = buildDownloadProgress(downloadId, info, item);
+    const finalSize = progress.totalBytes || progress.bytesReceived;
 
-  const history = await YTQD_Storage.upsertHistoryRecord({
-    clientId: info.clientId,
-    attemptId: info.attemptId,
-    chromeDownloadId: downloadId,
-    filename: progress.filename || info.filename || '',
-    status: STATUS.COMPLETED,
-    bytesReceived: finalSize,
-    totalBytes: finalSize,
-    progress: 100,
-    speed: 0,
-    eta: 0,
-    completedAt: Date.now(),
-    error: null,
-  });
+    const history = await YTQD_Storage.upsertHistoryRecord({
+      clientId: info.clientId,
+      attemptId: info.attemptId,
+      chromeDownloadId: downloadId,
+      filename: progress.filename || info.filename || '',
+      status: STATUS.COMPLETED,
+      bytesReceived: finalSize,
+      totalBytes: finalSize,
+      progress: 100,
+      speed: 0,
+      eta: 0,
+      completedAt: Date.now(),
+      error: null,
+    });
 
-  await YTQD_Storage.removeActiveDownload(downloadId);
-  activeMetaByDownloadId.delete(downloadId);
-  await saveActiveMetaMap();
-  progressSamplesByDownloadId.delete(downloadId);
-  lastStorageCheckpointByClientId.delete(info.clientId);
-  boundDownloadIds.delete(downloadId);
+    await YTQD_Storage.removeActiveDownload(downloadId);
+    activeMetaByDownloadId.delete(downloadId);
+    await saveActiveMetaMap();
+    progressSamplesByDownloadId.delete(downloadId);
+    lastStorageCheckpointByClientId.delete(info.clientId);
+    boundDownloadIds.delete(downloadId);
 
-  broadcastHistoryUpdated(history);
-  sendMessageToTab(info.tabId, MSG.DOWNLOAD_COMPLETE, {
-    filename: progress.filename || info.title,
-    quality: info.quality,
-  });
+    broadcastHistoryUpdated(history);
+    sendMessageToTab(info.tabId, MSG.DOWNLOAD_COMPLETE, {
+      filename: progress.filename || info.title,
+      quality: info.quality,
+    });
+  } finally {
+    completingDownloadIds.delete(downloadId);
+  }
 }
 
 async function handleDownloadInterrupted(downloadId, info, item, errCodeRaw) {
-  const errCode = errCodeRaw || item?.error || '';
-  const isCancelled = errCode === 'USER_CANCELED'
-    || cancelledClientIds.has(info.clientId)
-    || (info.attemptId && cancelledAttemptIds.has(info.attemptId));
+  if (completingDownloadIds.has(downloadId)) return;
+  completingDownloadIds.add(downloadId);
+  try {
+    const errCode = errCodeRaw || item?.error || '';
+    const isCancelled = errCode === 'USER_CANCELED'
+      || cancelledClientIds.has(info.clientId)
+      || (info.attemptId && cancelledAttemptIds.has(info.attemptId));
 
-  // If cancelled natively from chrome://downloads, also terminate backend work
-  if (isCancelled) {
-    const meta = activeMetaByDownloadId.get(downloadId);
-    if (meta?.requestId) {
-      notifyBackendCancel(meta.requestId, meta.cancelToken);
+    // If cancelled natively from chrome://downloads, also terminate backend work
+    if (isCancelled) {
+      const meta = activeMetaByDownloadId.get(downloadId);
+      if (meta?.requestId) {
+        notifyBackendCancel(meta.requestId, meta.cancelToken);
+      }
     }
-  }
 
-  const history = await YTQD_Storage.upsertHistoryRecord({
-    clientId: info.clientId,
-    attemptId: info.attemptId,
-    chromeDownloadId: downloadId,
-    status: isCancelled ? STATUS.CANCELLED : STATUS.FAILED,
-    speed: 0,
-    eta: null,
-    error: isCancelled ? null : (errCode || 'Download interrupted'),
+    const history = await YTQD_Storage.upsertHistoryRecord({
+      clientId: info.clientId,
+      attemptId: info.attemptId,
+      chromeDownloadId: downloadId,
+      status: isCancelled ? STATUS.CANCELLED : STATUS.FAILED,
+      speed: 0,
+      eta: null,
+      error: isCancelled ? null : (errCode || 'Download interrupted'),
   });
 
   await YTQD_Storage.removeActiveDownload(downloadId);
@@ -563,10 +577,13 @@ async function handleDownloadInterrupted(downloadId, info, item, errCodeRaw) {
   boundDownloadIds.delete(downloadId);
 
   broadcastHistoryUpdated(history);
-  if (!isCancelled) {
-    sendMessageToTab(info.tabId, MSG.DOWNLOAD_ERROR, {
-      error: `Download interrupted: ${errCode || 'unknown'}`,
-    });
+    if (!isCancelled) {
+      sendMessageToTab(info.tabId, MSG.DOWNLOAD_ERROR, {
+        error: `Download interrupted: ${errCode || 'unknown'}`,
+      });
+    }
+  } finally {
+    completingDownloadIds.delete(downloadId);
   }
 }
 
@@ -749,6 +766,12 @@ async function handleFetchFormats({ videoId }) {
 // ── Idempotent Chrome Download Binding ──
 
 async function bindChromeDownload(downloadId, trackingInfo, item) {
+  // Synchronous idempotent guard BEFORE any await so onCreated and download() callback cannot race
+  if (boundDownloadIds.has(downloadId)) {
+    return;
+  }
+  boundDownloadIds.add(downloadId);
+
   if (
     cancelledClientIds.has(trackingInfo.clientId)
     || (trackingInfo.attemptId && cancelledAttemptIds.has(trackingInfo.attemptId))
@@ -773,12 +796,6 @@ async function bindChromeDownload(downloadId, trackingInfo, item) {
     }
     return;
   }
-
-  // Idempotent guard if both onCreated and download() callback fire
-  if (boundDownloadIds.has(downloadId)) {
-    return;
-  }
-  boundDownloadIds.add(downloadId);
 
   if (trackingInfo.requestId) {
     activeMetaByDownloadId.set(downloadId, {
@@ -1187,8 +1204,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 
   const progress = buildDownloadProgress(downloadId, info, item);
 
-  active[downloadId] = {
-    ...info,
+  await YTQD_Storage.updateActiveDownload(downloadId, {
     filename: progress.filename || info.filename || '',
     bytesReceived: progress.bytesReceived,
     totalBytes: progress.totalBytes,
@@ -1197,8 +1213,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
     etaSeconds: progress.etaSeconds,
     state: progress.state,
     paused: progress.paused,
-  };
-  await YTQD_Storage.set({ ytqd_active: active });
+  });
 
   const history = await YTQD_Storage.upsertHistoryRecord({
     clientId: info.clientId,
@@ -1244,17 +1259,18 @@ chrome.commands.onCommand.addListener(async (command) => {
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
     console.log('[YTQD] Extension installed');
-    YTQD_Storage.set({
-      ytqd_settings: {
-        preferredQuality: '1080p',
-        preferredFormat: 'mp4',
-        backendUrl: YTQD_CONSTANTS.API_BASE_URL,
-        apiKey: '',
-        showToastNotifications: true,
-        autoSelectBestQuality: false,
-      },
-      downloadHistory: [],
-      ytqd_active: {},
+    YTQD_Storage.updateSettings({
+      preferredQuality: '1080p',
+      preferredFormat: 'mp4',
+      performanceMode: 'auto',
+      compatibilityMode: 'original',
+      conversionQuality: 'balanced',
+      hardwareAcceleration: 'auto',
+      deliveryMode: 'auto',
+      backendUrl: YTQD_CONSTANTS.API_BASE_URL,
+      apiKey: '',
+      showToastNotifications: true,
+      autoSelectBestQuality: false,
     });
   }
 });
